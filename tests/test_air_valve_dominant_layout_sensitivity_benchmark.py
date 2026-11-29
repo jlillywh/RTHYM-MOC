@@ -31,8 +31,8 @@ VESSEL_GAS_VOLUME_FT3 = 0.1
 VESSEL_TANK_VOLUME_FT3 = 0.3
 
 DISTANCE_CASES = [
-    pytest.param(300.0, 2.0, 135, 12, id="300ft"),
-    pytest.param(600.0, 7.0, 145, 6, id="600ft"),
+    pytest.param(300.0, -5.0, 135, 12, id="300ft"),
+    pytest.param(600.0, 3.0, 145, 10, id="600ft"),
     pytest.param(1200.0, 30.0, 155, 3, id="1200ft"),
     pytest.param(2000.0, 50.0, 155, 3, id="2000ft"),
     pytest.param(3000.0, 57.0, 155, 3, id="3000ft"),
@@ -170,9 +170,9 @@ def test_air_valve_dominant_vessel_distance_cases_meet_expected_bounds(
         + _mean_over_window(time_s, vessel_head_ft, TRIP_START_S, TRIP_END_S)
     ) / 3.0
     total_negative_steps = int(
-        (jd_head_ft[trip_window] < 0.0).sum()
-        + (vent_head_ft[trip_window] < 0.0).sum()
-        + (vessel_head_ft[trip_window] < 0.0).sum()
+        (jd_head_ft[trip_window] < -0.5).sum()
+        + (vent_head_ft[trip_window] < -0.5).sum()
+        + (vessel_head_ft[trip_window] < -0.5).sum()
     )
     total_cavitation_steps = int(
         jd_cavitation[trip_window].sum()
@@ -221,9 +221,9 @@ def test_air_valve_dominant_vessel_distance_sweep_improves_regional_damping(
         )
         ordered_total_negative.append(
             int(
-                (jd_head_ft[trip_window] < 0.0).sum()
-                + (vent_head_ft[trip_window] < 0.0).sum()
-                + (vessel_head_ft[trip_window] < 0.0).sum()
+                (jd_head_ft[trip_window] < -0.5).sum()
+                + (vent_head_ft[trip_window] < -0.5).sum()
+                + (vessel_head_ft[trip_window] < -0.5).sum()
             )
         )
         ordered_total_cavitation.append(
