@@ -607,16 +607,18 @@ void MOCSolver::initGrid() {
         }
         if (ns.input.type == NodeType::AirValve) {
             // Air valves start closed in the loaded steady-state operating
-            // point. A trapped pocket is created only when the local junction
-            // would otherwise go subatmospheric.
-            ns.gas_volume_ft3 = std::max(0.0,
-                std::min(ns.input.gas_volume, std::max(ns.input.tank_volume, 1e-6)));
-            if (ns.gas_volume_ft3 > 1e-6) {
-                constexpr double H_ATM_FT = 33.9;
-                const double H_ref_abs = H_ATM_FT + ns.input.air_release_head;
-                double p0 = RHO_WATER_G * H_ref_abs;
+            // point when head is at or above the vent reference head. A
+            // pre-existing pocket is active at t=0 only if the initial state
+            // is already sub-atmospheric relative to the vent seat.
+            constexpr double H_ATM_FT = 33.9;
+            const double H_ref = ns.input.elevation + ns.input.air_release_head;
+            if (ns.input.head < H_ref - 1e-6 && ns.input.gas_volume > 1e-6) {
+                ns.gas_volume_ft3 = ns.input.gas_volume;
+                const double H_ref_abs = std::max(1e-6, H_ATM_FT + ns.input.air_release_head);
+                const double p0 = RHO_WATER_G * H_ref_abs;
                 ns.gas_constant = (p0 * ns.gas_volume_ft3) / (R_AIR * T_ATM_R);
             } else {
+                ns.gas_volume_ft3 = 0.0;
                 ns.gas_constant = 0.0;
             }
         }
@@ -1387,7 +1389,9 @@ void MOCSolver::stepMOC() {
         case NodeType::AirValve: {
             constexpr double H_ATM_FT = 33.9;
             const double H_ref = n.elevation + n.air_release_head;
-            const double H_ref_abs = H_ATM_FT + n.air_release_head;
+            const double H_ref_abs = std::max(1e-6, H_ATM_FT + n.air_release_head);
+            const double p_atm_abs = RHO_WATER_G * H_ref_abs;
+            const double rho_atm = (RHO_WATER_G * H_ATM_FT) / (R_AIR * T_ATM_R);
 
             double sum_AB_C = 0.0, sum_AB = 0.0;
             for (int pi : in_pipes) {
@@ -1400,88 +1404,158 @@ void MOCSolver::stepMOC() {
                 sum_AB_C += AB * bndry[pi].C_M;
                 sum_AB   += AB;
             }
-            const double Q_dem = n.demand * GPM_TO_CFS;
-            const double H_junc = (sum_AB > 1e-12)
-                ? (sum_AB_C - Q_dem) / sum_AB
-                : getInitialHead(ns);
+            if (sum_AB <= 1e-12) {
+                ns.actual_demand = 0.0;
+                break;
+            }
 
-            const bool pocket_active = ns.gas_volume_ft3 > 1e-6;
-            if (!pocket_active && H_junc >= H_ref) {
-                const double H_closed = std::max(H_vap, H_junc);
+            const double Q_dem = n.demand * GPM_TO_CFS;
+            const double H_junc = (sum_AB_C - Q_dem) / sum_AB;
+            const bool clamp_to_vapor =
+                (cavitation_model_ == CavitationModel::LegacyClamp) ||
+                (cavitation_model_ == CavitationModel::DVCM);
+
+            const double V0 = std::max(0.0, ns.gas_volume_ft3);
+            const double M0 = std::max(0.0, ns.gas_constant);
+            const bool pocket_active = (V0 > 1e-6);
+
+            const double admit_d_ft = std::max(0.0, n.diameter) / 12.0;
+            const double release_d_ft = std::max(0.0, n.air_release_diameter) / 12.0;
+            const double A_admit = M_PI_ * 0.25 * admit_d_ft * admit_d_ft;
+            const double A_release = M_PI_ * 0.25 * release_d_ft * release_d_ft;
+            const double C_in = std::max(n.loss_coeff_in, 1e-9);
+            const double C_out = std::max(n.loss_coeff_out, 1e-9);
+
+            if (!pocket_active && (H_junc >= H_ref || A_admit <= 1e-15)) {
+                const double H_closed = clamp_to_vapor ? std::max(H_vap, H_junc) : H_junc;
                 for (int pi : in_pipes)  set_downstream(pi, H_closed);
                 for (int pi : out_pipes) set_upstream  (pi, H_closed);
                 ns.actual_demand = n.demand;
                 ns.gas_volume_ft3 = 0.0;
                 ns.gas_constant = 0.0;
+                ns.air_loss_rate_gpm = 0.0;
+                ns.gas_pressure_psi = 0.0;
                 break;
             }
 
-            if (!pocket_active) {
-                ns.gas_volume_ft3 = std::max(1e-4, n.gas_volume);
-                const double p0 = RHO_WATER_G * H_ref_abs;
-                ns.gas_constant = (p0 * ns.gas_volume_ft3) / (R_AIR * T_ATM_R);
+            // Coupled implicit air-pocket equilibrium:
+            //   net_Q(H) = sum_AB * (H_junc - H)
+            //   V_new(H) = V0 - net_Q(H) * dt_ = V0 + sum_AB * (H - H_junc) * dt_
+            const double Aq = sum_AB * dt_;
+            const double H_zero = H_junc - (V0 / Aq);
+
+            auto evalPocketAtHead = [&](double H, double& V_out, double& M_out, double& p_out) -> double {
+                V_out = std::max(1e-12, V0 + Aq * (H - H_junc));
+                const double H_abs_cand = std::max(1e-6, (H - n.elevation) + H_ATM_FT);
+                const double p_cand = RHO_WATER_G * H_abs_cand;
+                const double M_atm_eq = (p_atm_abs * V_out) / (R_AIR * T_ATM_R);
+
+                if (H < H_ref - 1e-12) {
+                    const double pr = std::min(1.0, std::max(0.0, p_cand / p_atm_abs));
+                    const double m_dot_in = computeCompressibleAirFlow(C_in, A_admit, p_atm_abs, pr, T_ATM_R);
+                    // Passive atmospheric admission cannot pressurise the pocket above p_atm_abs.
+                    M_out = std::min(M0 + m_dot_in * dt_, std::max(M0, M_atm_eq));
+                    p_out = (M_out * R_AIR * T_ATM_R) / V_out;
+                } else if (H > H_ref + 1e-12) {
+                    const double pr = std::min(1.0, std::max(0.0, p_atm_abs / p_cand));
+                    const double m_dot_out = computeCompressibleAirFlow(C_out, A_release, p_cand, pr, T_ATM_R);
+                    // Passive venting to atmosphere cannot depressurise the pocket below p_atm_abs.
+                    M_out = std::max(std::min(M0, M_atm_eq), std::max(0.0, M0 - m_dot_out * dt_));
+                    p_out = (M_out * R_AIR * T_ATM_R) / V_out;
+                } else {
+                    M_out = M0;
+                    p_out = (M_out * R_AIR * T_ATM_R) / V_out;
+                }
+
+                const double H_pocket = n.elevation + (p_out / RHO_WATER_G) - H_ATM_FT;
+                return H_pocket - H;
+            };
+
+            const double V_eps = 1e-8;
+            const double H_zero_eps = H_junc - ((V0 - V_eps) / Aq);
+            const double H_lo = clamp_to_vapor ? std::max(H_vap, H_zero_eps) : H_zero_eps;
+
+            double V_after = 0.0, M_after = 0.0, p_pocket = p_atm_abs;
+            double H_P = H_lo;
+            bool pocket_closed_this_step = false;
+
+            const double f_lo = evalPocketAtHead(H_lo, V_after, M_after, p_pocket);
+            if (f_lo <= 0.0) {
+                if (H_zero >= H_ref - 1e-9) {
+                    // All remaining air mass vents as V reaches 0; liquid columns rejoin cleanly.
+                    H_P = clamp_to_vapor ? std::max(H_vap, H_zero) : H_zero;
+                    pocket_closed_this_step = true;
+                } else {
+                    // Clamped at vapor pressure (undersized admission port under deep column separation).
+                    H_P = H_lo;
+                }
+            } else {
+                double H_hi = H_ref;
+                double V_hi = 0.0, M_hi = 0.0, p_hi = p_atm_abs;
+                if (H_hi <= H_lo || evalPocketAtHead(H_hi, V_hi, M_hi, p_hi) > 0.0) {
+                    const double H_off = H_ATM_FT - n.elevation;
+                    const double K0 = (M0 * R_AIR * T_ATM_R) / RHO_WATER_G;
+                    const double H_mid_q = 0.5 * (H_zero - H_off);
+                    const double dH_q = 0.5 * (H_zero + H_off);
+                    const double H_no_vent = H_mid_q + std::sqrt(dH_q * dH_q + (K0 / Aq));
+                    H_hi = std::max(H_lo, std::max(H_ref, H_no_vent)) + 1.0;
+                    while (evalPocketAtHead(H_hi, V_hi, M_hi, p_hi) > 0.0) {
+                        H_hi = H_lo + 2.0 * (H_hi - H_lo) + 10.0;
+                    }
+                }
+
+                double a = H_lo;
+                double b = H_hi;
+                for (int iter = 0; iter < 60; ++iter) {
+                    const double mid = 0.5 * (a + b);
+                    const double f_mid = evalPocketAtHead(mid, V_after, M_after, p_pocket);
+                    if (std::abs(f_mid) <= 1e-11 || (b - a) <= 1e-11) {
+                        a = b = mid;
+                        break;
+                    }
+                    if (f_mid > 0.0) {
+                        a = mid;
+                    } else {
+                        b = mid;
+                    }
+                }
+                H_P = 0.5 * (a + b);
+                evalPocketAtHead(H_P, V_after, M_after, p_pocket);
+                if (V_after <= 1e-6) {
+                    pocket_closed_this_step = true;
+                }
             }
 
-            const double p_pocket = (std::max(1e-12, ns.gas_constant) * R_AIR * T_ATM_R) / std::max(ns.gas_volume_ft3, 1e-6);
-            const double H_abs = std::max(1e-6, p_pocket / RHO_WATER_G);
-            double H_P = n.elevation + H_abs - H_ATM_FT;
-            const bool clamp_to_vapor =
-                (cavitation_model_ == CavitationModel::LegacyClamp) ||
-                (cavitation_model_ == CavitationModel::DVCM);
             if (clamp_to_vapor && H_P < H_vap) H_P = H_vap;
 
-            double net_Q = 0.0; // CFS into the air chamber (positive compresses air)
             for (int pi : in_pipes) {
                 const int last = pipes_[pi].num_nodes - 1;
                 newH[pi][last] = H_P;
-                const double V_new = (bndry[pi].C_P - H_P) / bndry[pi].B;
-                newV[pi][last] = V_new;
-                net_Q += V_new * pipes_[pi].area;
+                newV[pi][last] = (bndry[pi].C_P - H_P) / bndry[pi].B;
             }
             for (int pi : out_pipes) {
                 newH[pi][0] = H_P;
-                const double V_new = (H_P - bndry[pi].C_M) / bndry[pi].B;
-                newV[pi][0] = V_new;
-                net_Q -= V_new * pipes_[pi].area;
+                newV[pi][0] = (H_P - bndry[pi].C_M) / bndry[pi].B;
             }
 
-            const double chamber_vol = std::max(n.tank_volume, 1e-6);
-            const double V_after_water = std::max(1e-6,
-                std::min(ns.gas_volume_ft3 - net_Q * dt_, chamber_vol));
-
-            const double admit_d_ft = n.diameter / 12.0;
-            const double release_d_ft = n.air_release_diameter / 12.0;
-            const double A_admit = M_PI_ * std::pow(admit_d_ft / 2.0, 2.0);
-            const double A_release = M_PI_ * std::pow(release_d_ft / 2.0, 2.0);
-
-            double M_after_air = ns.gas_constant;
-            double Q_air_cfs = 0.0;
-            const double rho_atm = (RHO_WATER_G * H_ATM_FT) / (R_AIR * T_ATM_R);
-
-            if (H_abs < H_ref_abs - 1e-9) {
-                const double p_atm_abs = RHO_WATER_G * H_ref_abs;
-                const double pr = p_pocket / p_atm_abs;
-                const double m_dot_in = computeCompressibleAirFlow(std::max(n.loss_coeff_in, 1e-9), A_admit, p_atm_abs, pr, T_ATM_R);
-                M_after_air += m_dot_in * dt_;
-            } else if (H_abs > H_ref_abs + 1e-9 && V_after_water > 1e-6) {
-                const double p_atm_abs = RHO_WATER_G * H_ref_abs;
-                const double pr = p_atm_abs / p_pocket;
-                const double m_dot_out = computeCompressibleAirFlow(std::max(n.loss_coeff_out, 1e-9), A_release, p_pocket, pr, T_ATM_R);
-                M_after_air = std::max(1e-12, M_after_air - m_dot_out * dt_);
-                Q_air_cfs = m_dot_out / rho_atm;
-            }
-
-            if (V_after_water <= 5e-4) {
+            if (pocket_closed_this_step) {
+                const double dM_out = std::max(0.0, M0);
+                const double Q_air_cfs = (dt_ > 1e-12 && rho_atm > 1e-12) ? (dM_out / (rho_atm * dt_)) : 0.0;
                 ns.gas_volume_ft3 = 0.0;
                 ns.gas_constant = 0.0;
-                ns.air_loss_rate_gpm = 0.0;
-            } else {
-                ns.gas_volume_ft3 = V_after_water;
-                ns.gas_constant = M_after_air;
                 ns.air_loss_rate_gpm = Q_air_cfs * 448.831;
-                ns.air_cumulative_loss_gal += Q_air_cfs * dt_ * 7.48052;
+                ns.air_cumulative_loss_gal += (dM_out / std::max(rho_atm, 1e-12)) * 7.48052;
+                ns.gas_pressure_psi = 0.0;
+            } else {
+                const double dM_out = (H_P > H_ref + 1e-9) ? std::max(0.0, M0 - M_after) : 0.0;
+                const double Q_air_cfs = (dt_ > 1e-12 && rho_atm > 1e-12) ? (dM_out / (rho_atm * dt_)) : 0.0;
+                ns.gas_volume_ft3 = V_after;
+                ns.gas_constant = M_after;
+                ns.air_loss_rate_gpm = Q_air_cfs * 448.831;
+                ns.air_cumulative_loss_gal += (dM_out / std::max(rho_atm, 1e-12)) * 7.48052;
+                const double H_pocket_abs = std::max(1e-6, p_pocket / RHO_WATER_G);
+                ns.gas_pressure_psi = (H_pocket_abs - H_ATM_FT) * 0.433;
             }
-            ns.gas_pressure_psi = (H_abs - 33.9) * 0.433;
             ns.actual_demand = n.demand;
             break;
         }

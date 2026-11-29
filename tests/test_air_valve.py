@@ -156,3 +156,52 @@ def test_air_valve_trapped_air_releases_gradually_after_pump_restart():
     assert abs(late_restart_head_ft - pretrip_head_ft) <= 10.0, (
         f"Expected the vent head to settle back near the pre-trip level after air release, got late={late_restart_head_ft:.2f} ft vs pre={pretrip_head_ft:.2f} ft"
     )
+
+
+def test_large_orifice_air_valve_downstream_of_closing_valve_no_phantom_surge():
+    """Regression: large admission orifice + small nominal tank_volume must not over-inject air or create phantom flow."""
+    solver = m.MOCSolver()
+    solver.add_node(_make_node("Rup", "PressureBoundary", head=100.0, elevation=0.0))
+    solver.add_node(_make_node("Vmain", "Valve", diameter=24.0, current_setting=15.0, elevation=0.0, head=89.0))
+    solver.add_node(
+        _make_node(
+            "AV_dn",
+            "AirValve",
+            elevation=0.0,
+            head=28.0,
+            diameter=36.0,
+            air_release_diameter=0.25,
+            gas_volume=0.05,
+            tank_volume=2.0,
+            loss_coeff_in=0.8,
+            loss_coeff_out=0.7,
+        )
+    )
+    solver.add_node(_make_node("J_dn", "Junction", elevation=0.0, head=26.5))
+    solver.add_node(_make_node("Rdn", "PressureBoundary", head=25.0, elevation=0.0))
+
+    for pid, u, v, length_ft in [
+        ("Pup", "Rup", "Vmain", 800.0),
+        ("P4", "Vmain", "AV_dn", 170.0),
+        ("P7", "AV_dn", "J_dn", 330.0),
+        ("P5", "J_dn", "Rdn", 500.0),
+    ]:
+        p = m.PipeInput()
+        p.id = pid
+        p.from_node = u
+        p.to_node = v
+        p.length = length_ft
+        p.diameter = 36.0
+        p.roughness = 150.0
+        p.flow_gpm = 28000.0
+        solver.add_pipe(p)
+
+    solver.set_valve_schedule("Vmain", [(0.0, 15.0), (2.0, 15.0), (4.0, 5.0), (14.0, 0.0), (40.0, 0.0)])
+    data = solver.run(total_time=40.0, dt=0.01)
+
+    av_p = np.asarray(data["node_pressure"]["AV_dn"])
+    p7_q = np.asarray(data["pipe_flow_gpm"]["P7"])
+
+    assert float(np.max(av_p)) < 45.0, f"Expected smooth bounded pressure at downstream air valve, got {float(np.max(av_p)):.2f} psi"
+    assert float(np.min(av_p)) > -1.0, f"Expected air valve to prevent vacuum collapse, got {float(np.min(av_p)):.3f} psi"
+    assert float(np.max(p7_q)) < 31000.0, f"Expected downstream flow never to surge above steady inflow, got {float(np.max(p7_q)):.1f} GPM"
