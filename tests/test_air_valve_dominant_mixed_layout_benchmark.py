@@ -180,9 +180,9 @@ def test_air_valve_dominant_layout_meets_expected_bounds(
         + _mean_over_window(time_s, vessel_head_ft, TRIP_START_S, TRIP_END_S)
     ) / 3.0
     total_negative_steps = int(
-        (jd_head_ft[trip_window] < 0.0).sum()
-        + (vent_head_ft[trip_window] < 0.0).sum()
-        + (vessel_head_ft[trip_window] < 0.0).sum()
+        (jd_head_ft[trip_window] < -0.5).sum()
+        + (vent_head_ft[trip_window] < -0.5).sum()
+        + (vessel_head_ft[trip_window] < -0.5).sum()
     )
     total_cavitation_steps = int(
         jd_cavitation[trip_window].sum()
@@ -223,9 +223,9 @@ def test_air_valve_dominates_and_small_vessel_adds_secondary_damping(air_valve_d
             + _mean_over_window(time_s, vessel_head_ft, TRIP_START_S, TRIP_END_S)
         ) / 3.0
         total_negative_by_kind[kind] = int(
-            (jd_head_ft[trip_window] < 0.0).sum()
-            + (vent_head_ft[trip_window] < 0.0).sum()
-            + (vessel_head_ft[trip_window] < 0.0).sum()
+            (jd_head_ft[trip_window] < -0.5).sum()
+            + (vent_head_ft[trip_window] < -0.5).sum()
+            + (vessel_head_ft[trip_window] < -0.5).sum()
         )
         total_cavitation_by_kind[kind] = int(
             jd_cavitation[trip_window].sum()

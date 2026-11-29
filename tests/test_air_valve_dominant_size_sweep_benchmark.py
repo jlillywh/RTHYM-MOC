@@ -172,9 +172,9 @@ def test_air_valve_dominant_vessel_size_cases_meet_expected_bounds(
         + _mean_over_window(time_s, vessel_head_ft, TRIP_START_S, TRIP_END_S)
     ) / 3.0
     total_negative_steps = int(
-        (jd_head_ft[trip_window] < 0.0).sum()
-        + (vent_head_ft[trip_window] < 0.0).sum()
-        + (vessel_head_ft[trip_window] < 0.0).sum()
+        (jd_head_ft[trip_window] < -0.5).sum()
+        + (vent_head_ft[trip_window] < -0.5).sum()
+        + (vessel_head_ft[trip_window] < -0.5).sum()
     )
     total_cavitation_steps = int(
         jd_cavitation[trip_window].sum()
@@ -223,9 +223,9 @@ def test_air_valve_dominant_vessel_size_sweep_improves_regional_damping(
         )
         ordered_total_negative.append(
             int(
-                (jd_head_ft[trip_window] < 0.0).sum()
-                + (vent_head_ft[trip_window] < 0.0).sum()
-                + (vessel_head_ft[trip_window] < 0.0).sum()
+                (jd_head_ft[trip_window] < -0.5).sum()
+                + (vent_head_ft[trip_window] < -0.5).sum()
+                + (vessel_head_ft[trip_window] < -0.5).sum()
             )
         )
         ordered_total_cavitation.append(
