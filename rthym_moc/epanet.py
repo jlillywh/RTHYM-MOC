@@ -64,7 +64,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from . import MOCSolver
 
-from ._rthym_moc import NodeInput, PipeInput
+from ._rthym_moc import PSI_TO_FT, NodeInput, PipeInput
 from .units import (
     area_m2_to_ft2,
     diameter_mm_to_in,
@@ -125,7 +125,7 @@ _TANK_DIAM_TO_FT: dict[str, float] = dict(_LEN_TO_FT)
 
 # Pressure setpoint (PRV/PSV setting) → ft  (US = psi → ft, SI = m → ft)
 _PRES_TO_FT: dict[str, float] = {
-    **{k: 2.31    for k in _US_UNITS},
+    **{k: PSI_TO_FT for k in _US_UNITS},
     **{k: 3.28084 for k in _SI_UNITS},
 }
 

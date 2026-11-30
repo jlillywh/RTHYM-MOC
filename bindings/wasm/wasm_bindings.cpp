@@ -9,8 +9,10 @@
 #include <emscripten/val.h>
 #include "moc_solver.hpp"
 #include <cmath>
+#include <limits>
 #include <string>
 #include <utility>
+#include <vector>
 
 using namespace emscripten;
 using namespace rthym;
@@ -81,6 +83,58 @@ emscripten::val convert_snapshot_to_val(const StepSnapshot& snapshot) {
     return res;
 }
 
+// Zero-FFI flat Float64Array snapshot view in registration order:
+//   [0] = num_nodes, [1] = num_links
+//   followed by num_nodes * 23 doubles, then num_links * 2 doubles.
+emscripten::val get_packed_step_snapshot_view(const MOCSolver& solver) {
+    static std::vector<double> packed;
+    const StepSnapshot snap = solver.capture_step_snapshot();
+    const size_t n_nodes = snap.nodes.size();
+    const size_t n_links = snap.links.size();
+    constexpr size_t NODE_STRIDE = 23;
+    constexpr size_t LINK_STRIDE = 2;
+    packed.resize(2 + n_nodes * NODE_STRIDE + n_links * LINK_STRIDE);
+    packed[0] = static_cast<double>(n_nodes);
+    packed[1] = static_cast<double>(n_links);
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    size_t off = 2;
+    for (size_t i = 0; i < n_nodes; ++i) {
+        const auto& nd = snap.nodes[i];
+        packed[off + 0]  = nd.pressure_psi;
+        packed[off + 1]  = nd.upstream_pressure_psi;
+        packed[off + 2]  = nd.downstream_pressure_psi;
+        packed[off + 3]  = nd.upstream_head_ft;
+        packed[off + 4]  = nd.downstream_head_ft;
+        packed[off + 5]  = nd.flow_gpm;
+        packed[off + 6]  = nd.actual_demand_gpm;
+        packed[off + 7]  = nd.reverse_flow_blocked ? 1.0 : 0.0;
+        packed[off + 8]  = nd.cavitation ? 1.0 : 0.0;
+        packed[off + 9]  = nd.cavity_active ? 1.0 : 0.0;
+        packed[off + 10] = nd.cavity_volume_ft3;
+        packed[off + 11] = nd.cavity_collapse_flag ? 1.0 : 0.0;
+        packed[off + 12] = static_cast<double>(nd.cavity_collapse_count);
+        packed[off + 13] = nd.current_speed;
+        packed[off + 14] = nd.current_setting;
+        packed[off + 15] = nd.has_power.has_value() ? (*nd.has_power ? 1.0 : 0.0) : qnan;
+        packed[off + 16] = nd.surge_level_ft.value_or(qnan);
+        packed[off + 17] = nd.gas_volume_ft3.value_or(qnan);
+        packed[off + 18] = nd.gas_pressure_psi.value_or(qnan);
+        packed[off + 19] = nd.air_loss_rate_gpm.value_or(qnan);
+        packed[off + 20] = nd.air_cumulative_loss_gal.value_or(qnan);
+        packed[off + 21] = nd.tank_flow_gpm.value_or(qnan);
+        packed[off + 22] = nd.valve_position.value_or(qnan);
+        off += NODE_STRIDE;
+    }
+    for (size_t j = 0; j < n_links; ++j) {
+        const auto& lk = snap.links[j];
+        packed[off + 0] = lk.flow_gpm;
+        packed[off + 1] = lk.headloss_ft;
+        off += LINK_STRIDE;
+    }
+    return emscripten::val(emscripten::typed_memory_view(packed.size(), packed.data()));
+}
+
 EMSCRIPTEN_BINDINGS(rthym_moc) {
     class_<NodeInput>("NodeInput")
         .constructor<>()
@@ -98,6 +152,7 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("level", &NodeInput::level)
         .property("max_level", &NodeInput::max_level)
         .property("demand", &NodeInput::demand)
+        .property("pressure_dependent_demand", &NodeInput::pressure_dependent_demand)
         .property("current_speed", &NodeInput::current_speed)
         .property("has_power", &NodeInput::has_power)
         .property("current_setting", &NodeInput::current_setting)
@@ -119,7 +174,8 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("inertia_wr2",      &NodeInput::inertia_wr2)
         .property("speed_rpm",        &NodeInput::speed_rpm)
         .property("efficiency",       &NodeInput::efficiency)
-        .property("ramp_time",        &NodeInput::ramp_time);
+        .property("ramp_time",        &NodeInput::ramp_time)
+        .property("specific_speed",   &NodeInput::specific_speed);
 
     class_<PipeInput>("PipeInput")
         .constructor<>()
@@ -149,7 +205,9 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .value("Steady", TransientFrictionModel::Steady)
         .value("QuasiSteady", TransientFrictionModel::QuasiSteady)
         .value("BrunoneIIR", TransientFrictionModel::BrunoneIIR)
-        .value("Vitkovsky", TransientFrictionModel::Vitkovsky);
+        .value("Vitkovsky", TransientFrictionModel::Vitkovsky)
+        .value("VardyBrownIIR", TransientFrictionModel::VardyBrownIIR)
+        .value("VitkovskyCorrected", TransientFrictionModel::VitkovskyCorrected);
 
     class_<ControlRuleInput>("ControlRuleInput")
         .constructor<>()
@@ -179,6 +237,8 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .function("set_pump_speed", &MOCSolver::set_pump_speed)
         .function("set_pump_command_speed", &MOCSolver::set_pump_command_speed)
         .function("set_pump_power", &MOCSolver::set_pump_power)
+        .function("clear_pump_curve", &MOCSolver::clear_pump_curve)
+        .function("add_pump_curve_point", &MOCSolver::add_pump_curve_point)
         .function("set_generator_connected", &MOCSolver::set_pump_power)
         .function("set_node_demand", &MOCSolver::set_node_demand)
         .function("set_node_head", &MOCSolver::set_node_head)
@@ -187,7 +247,11 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .function("stepMOC", &MOCSolver::stepMOC)
         .function("set_dt", &MOCSolver::set_dt)
         .function("get_dt", &MOCSolver::get_dt)
+        .function("set_psi_to_ft", &MOCSolver::set_psi_to_ft)
+        .function("get_psi_to_ft", &MOCSolver::get_psi_to_ft)
         .function("set_p_vapor_psi", &MOCSolver::set_p_vapor_psi)
+        .function("set_pressure_dependent_demand", &MOCSolver::set_pressure_dependent_demand)
+        .function("get_pressure_dependent_demand", &MOCSolver::get_pressure_dependent_demand)
         .function("set_usf_tau", &MOCSolver::set_usf_tau)
         .function("set_k_bru", &MOCSolver::set_k_bru)
         .function("set_friction_model", &MOCSolver::set_friction_model)
@@ -200,5 +264,6 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .function("get_interpolation_mode", &MOCSolver::get_interpolation_mode)
         .function("get_step_results", +[](const MOCSolver& solver) {
             return convert_snapshot_to_val(solver.capture_step_snapshot());
-        });
+        })
+        .function("get_packed_step_snapshot", &get_packed_step_snapshot_view);
 }

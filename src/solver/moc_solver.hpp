@@ -19,7 +19,8 @@ namespace rthym {
 // ── Physical constants (US customary units) ──────────────────────────────────
 constexpr double G_FT_S2    = 32.2;        // ft/s²
 constexpr double GPM_TO_CFS = 0.002228;    // GPM → ft³/s
-constexpr double PSI_TO_FT  = 2.31;        // psi → ft of water
+constexpr double PSI_TO_FT        = 2.31;        // legacy default psi → ft of water
+constexpr double PSI_TO_FT_EXACT  = 2.3066587;   // standard 4°C water psi → ft (matches R-THYM units.js)
 constexpr double M_PI_      = 3.14159265358979323846;
 constexpr double NU_FT2_S   = 1.07e-5;    // kinematic viscosity of water at ~60°F, ft²/s
 
@@ -53,6 +54,8 @@ enum class TransientFrictionModel {
     QuasiSteady = 1,
     BrunoneIIR = 2,
     Vitkovsky = 3,
+    VardyBrownIIR = 4,
+    VitkovskyCorrected = 5,
 };
 
 enum class WaveSpeedDistortionAction {
@@ -86,11 +89,13 @@ struct NodeInput {
 
     // Demand
     double  demand              = 0.0;   // GPM (Junction / OutflowNode / InflowNode)
+    bool    pressure_dependent_demand = false; // Orifice PDD mode: Q(t) = Q0 * sqrt((H - z) / (H0 - z))
 
     // Pump fields
     double  current_speed       = 100.0; // % rated speed
     double  design_head         = 0.0;   // ft shut-off/design head
     double  design_flow         = 0.0;   // GPM at BEP
+    std::vector<std::pair<double, double>> pump_curve; // Optional custom (flow_gpm, head_ft) points
     bool    has_power           = true;  // electrical power (PCV shutdown vs outage)
     double  inertia_wr2         = 0.0;   // lb·ft² (rotational inertia, 0 = no inertia/falls back to schedule)
     double  speed_rpm           = 1750.0;// rated speed (RPM)
@@ -275,6 +280,7 @@ struct PipeState {
     double a_wave_design = 4000.0; // ft/s  (Korteweg / rigid default before Courant rounding)
     double a_wave    = 4000.0; // ft/s  (Courant-adjusted)
     double f         = 0.02;   // Darcy-Weisbach friction factor
+    double hw_f_coeff = 0.0;   // Precomputed Hazen-Williams -> Darcy f factor: f = hw_f_coeff * |V|^(-0.148)
     double k_minor   = 0.0;    // dimensionless local-loss K distributed across the pipe
 
     std::vector<double> H;          // head (ft)          [num_nodes]
@@ -307,8 +313,19 @@ struct NodeState {
     double command_speed = 100.0;
     double surge_level_ft   = 0.0;  // Standpipe current water surface (ft)
     double actual_demand    = 0.0;  // GPM  (updated by solver, Junction/OutflowNode)
+    double pdd_ref_head_drop_ft = 0.0; // Steady-state (H0 - z) ft for PDD orifice calibration
     double gas_volume_ft3   = 0.0;  // HydropneumaticTank / AirValve current gas volume (ft³)
     double gas_constant     = 0.0;  // HydropneumaticTank: C = H_g_abs * V_g^n; AirValve: M = H_g_abs * V_g
+
+    // Custom multi-point pump curve state (populated in initGrid when input.pump_curve has >= 2 pts)
+    bool   has_custom_pump_curve = false;
+    bool   custom_pump_power_law = false;
+    double pump_curve_a          = 0.0; // Shutoff head A (ft)
+    double pump_curve_b          = 0.0; // Power-law B in H(Q_gpm) = A - B * Q_gpm^C
+    double pump_curve_c          = 2.0; // Power-law exponent C
+    double pump_runout_q_gpm     = 0.0; // Runout flow where H_rated(Q) = 0
+    double pump_theta_runout     = 1.25663706; // atan2(Q_runout / Q_D, 1.0) in (0, pi/2)
+    std::vector<std::pair<double, double>> sorted_pump_curve;
 
     // Additional transient metrics for UI compatibility
     double air_loss_rate_gpm = 0.0;
@@ -342,6 +359,9 @@ public:
     void set_pump_speed   (const std::string& id, double pct_speed);
     void set_pump_command_speed(const std::string& id, double pct_speed);
     void set_pump_power   (const std::string& id, bool has_power);
+    void set_pump_curve   (const std::string& id, const std::vector<std::pair<double, double>>& curve);
+    void clear_pump_curve (const std::string& id);
+    void add_pump_curve_point(const std::string& id, double flow_gpm, double head_ft);
     void set_node_demand  (const std::string& id, double demand_gpm);
     void set_node_head    (const std::string& id, double head_ft);
 
@@ -374,7 +394,19 @@ public:
     void   stepMOC();
     void   set_dt(double dt) { dt_ = dt; }
     double get_dt() const { return dt_; }
-    void   set_p_vapor_psi(double p_vapor_psi) { p_vapor_ = p_vapor_psi * PSI_TO_FT; }
+    void   set_psi_to_ft(double psi_to_ft) {
+        if (psi_to_ft > 0.0) {
+            psi_to_ft_ = psi_to_ft;
+            p_vapor_ = p_vapor_psi_ * psi_to_ft_;
+        }
+    }
+    double get_psi_to_ft() const { return psi_to_ft_; }
+    void   set_p_vapor_psi(double p_vapor_psi) {
+        p_vapor_psi_ = p_vapor_psi;
+        p_vapor_ = p_vapor_psi_ * psi_to_ft_;
+    }
+    void   set_pressure_dependent_demand(bool enable) { pressure_dependent_demand_ = enable; }
+    bool   get_pressure_dependent_demand() const { return pressure_dependent_demand_; }
     void   set_usf_tau(double usf_tau) { usf_tau_ = usf_tau; }
     void   set_k_bru(double k_bru) { k_Bru_ = k_bru; }
     void   set_friction_model(TransientFrictionModel friction_model) {
@@ -433,8 +465,11 @@ private:
                        std::vector<std::pair<double,double>>> head_schedules_;
 
     // Simulation parameters
-    double dt_      = 0.01;
-    double p_vapor_ = -14.0 * PSI_TO_FT; // ft (converted from psi at init)
+    double dt_          = 0.01;
+    double psi_to_ft_   = PSI_TO_FT;
+    double p_vapor_psi_ = -14.0;
+    double p_vapor_     = -14.0 * PSI_TO_FT; // ft (converted from psi at init)
+    bool   pressure_dependent_demand_ = false;
     CavitationModel cavitation_model_ = CavitationModel::LegacyClamp;
     bool enable_interior_dvcm_ = false;
     int  max_segments_per_pipe_ = 0; // 0 = uncapped; minimum 2 segments enforced in initGrid()
@@ -524,6 +559,8 @@ private:
     
     // Four-quadrant pump dynamics Suter curve lookup
     static void getSuterCoefficients(double specific_speed, double theta, double& wh, double& wb);
+    static double evalCustomPumpRatedHeadFt(const NodeState& ns, double q_gpm);
+    static void evalPumpSuterCoefficients(const NodeState& ns, double theta, double& wh, double& wb);
 };
 
 } // namespace rthym

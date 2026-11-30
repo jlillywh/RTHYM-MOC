@@ -389,6 +389,7 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("level",            &NodeInput::level)
         .def_readwrite("max_level",        &NodeInput::max_level)
         .def_readwrite("demand",           &NodeInput::demand)
+        .def_readwrite("pressure_dependent_demand", &NodeInput::pressure_dependent_demand)
         .def_readwrite("current_speed",    &NodeInput::current_speed)
         .def_readwrite("has_power",        &NodeInput::has_power)
         .def_readwrite("inertia_wr2",      &NodeInput::inertia_wr2)
@@ -399,6 +400,7 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("current_setting",  &NodeInput::current_setting)
         .def_readwrite("design_head",      &NodeInput::design_head)
         .def_readwrite("design_flow",      &NodeInput::design_flow)
+        .def_readwrite("pump_curve",       &NodeInput::pump_curve)
         .def_readwrite("k_open",           &NodeInput::k_open)
         .def_readwrite("diameter",         &NodeInput::diameter)
         .def_readwrite("air_release_head", &NodeInput::air_release_head)
@@ -470,6 +472,8 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .value("QuasiSteady", TransientFrictionModel::QuasiSteady)
         .value("BrunoneIIR", TransientFrictionModel::BrunoneIIR)
         .value("Vitkovsky", TransientFrictionModel::Vitkovsky)
+        .value("VardyBrownIIR", TransientFrictionModel::VardyBrownIIR)
+        .value("VitkovskyCorrected", TransientFrictionModel::VitkovskyCorrected)
         .export_values();
 
     // ── ControlType Enum ───────────────────────────────────────────────────
@@ -559,6 +563,25 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def("set_pump_power", &MOCSolver::set_pump_power,
             py::arg("id"), py::arg("has_power"),
             "Set whether a pump has electrical power (affects PCV shutdown hold logic).")
+        .def("set_pump_curve", &MOCSolver::set_pump_curve,
+            py::arg("id"), py::arg("curve"),
+            "Set custom (flow_gpm, head_ft) pump curve points for a Pump node.")
+        .def("clear_pump_curve", &MOCSolver::clear_pump_curve,
+            py::arg("id"),
+            "Clear custom pump curve points on a Pump node (reverts to 1-point design curve).")
+        .def("add_pump_curve_point", &MOCSolver::add_pump_curve_point,
+            py::arg("id"), py::arg("flow_gpm"), py::arg("head_ft"),
+            "Append a (flow_gpm, head_ft) point to a Pump node's custom curve.")
+        .def("set_psi_to_ft", &MOCSolver::set_psi_to_ft,
+            py::arg("psi_to_ft"),
+            "Configure the psi-to-ft head conversion constant (e.g. PSI_TO_FT_EXACT = 2.3066587).")
+        .def("get_psi_to_ft", &MOCSolver::get_psi_to_ft,
+            "Return the currently configured psi-to-ft head conversion constant.")
+        .def("set_pressure_dependent_demand", &MOCSolver::set_pressure_dependent_demand,
+            py::arg("enable"),
+            "Enable global pressure-dependent orifice demands Q(t) = Q0 * sqrt((H - z)/(H0 - z)).")
+        .def("get_pressure_dependent_demand", &MOCSolver::get_pressure_dependent_demand,
+            "Return whether global pressure-dependent demand mode is enabled.")
         .def("set_cavitation_model", &MOCSolver::set_cavitation_model,
             py::arg("cavitation_model"),
             "Select the cavitation model used by subsequent run() calls.")
@@ -821,7 +844,8 @@ PYBIND11_MODULE(_rthym_moc, m) {
             )pbdoc");
 
     // ── Module-level convenience constants ────────────────────────────────
-    m.attr("G_FT_S2")    = G_FT_S2;
-    m.attr("GPM_TO_CFS") = GPM_TO_CFS;
-    m.attr("PSI_TO_FT")  = PSI_TO_FT;
+    m.attr("G_FT_S2")          = G_FT_S2;
+    m.attr("GPM_TO_CFS")       = GPM_TO_CFS;
+    m.attr("PSI_TO_FT")        = PSI_TO_FT;
+    m.attr("PSI_TO_FT_EXACT")  = PSI_TO_FT_EXACT;
 }
