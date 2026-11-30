@@ -362,7 +362,7 @@ double MOCSolver::get_node_pressure(const std::string& id) const {
         throw std::invalid_argument("Node not found: " + id);
     }
     const auto& ns = nodes_[it->second];
-    return (get_node_head(id) - ns.input.elevation) / PSI_TO_FT;
+    return (get_node_head(id) - ns.input.elevation) / psi_to_ft_;
 }
 
 double MOCSolver::get_node_head_by_idx(int idx) const {
@@ -377,7 +377,7 @@ double MOCSolver::get_node_head_by_idx(int idx) const {
 
 double MOCSolver::get_node_pressure_by_idx(int idx) const {
     const auto& ns = nodes_[idx];
-    return (get_node_head_by_idx(idx) - ns.input.elevation) / PSI_TO_FT;
+    return (get_node_head_by_idx(idx) - ns.input.elevation) / psi_to_ft_;
 }
 
 double MOCSolver::get_node_gas_volume(const std::string& id) const {
@@ -443,6 +443,35 @@ void MOCSolver::set_pump_power(const std::string& id, bool has_power) {
     auto it = node_idx_map_.find(id);
     if (it != node_idx_map_.end())
         nodes_[it->second].input.has_power = has_power;
+}
+
+void MOCSolver::set_pump_curve(const std::string& id, const std::vector<std::pair<double, double>>& curve) {
+    auto& node_input = requireNodeInputMutable(node_inputs_, id, "set_pump_curve()");
+    requireNodeType(node_input, id, "set_pump_curve()", {NodeType::Pump}, "Pump");
+    node_input.pump_curve = curve;
+    auto it = node_idx_map_.find(id);
+    if (it != node_idx_map_.end())
+        nodes_[it->second].input.pump_curve = curve;
+}
+
+void MOCSolver::clear_pump_curve(const std::string& id) {
+    auto& node_input = requireNodeInputMutable(node_inputs_, id, "clear_pump_curve()");
+    requireNodeType(node_input, id, "clear_pump_curve()", {NodeType::Pump}, "Pump");
+    node_input.pump_curve.clear();
+    auto it = node_idx_map_.find(id);
+    if (it != node_idx_map_.end()) {
+        nodes_[it->second].input.pump_curve.clear();
+        nodes_[it->second].has_custom_pump_curve = false;
+    }
+}
+
+void MOCSolver::add_pump_curve_point(const std::string& id, double flow_gpm, double head_ft) {
+    auto& node_input = requireNodeInputMutable(node_inputs_, id, "add_pump_curve_point()");
+    requireNodeType(node_input, id, "add_pump_curve_point()", {NodeType::Pump}, "Pump");
+    node_input.pump_curve.emplace_back(flow_gpm, head_ft);
+    auto it = node_idx_map_.find(id);
+    if (it != node_idx_map_.end())
+        nodes_[it->second].input.pump_curve.emplace_back(flow_gpm, head_ft);
 }
 
 void MOCSolver::set_node_demand(const std::string& id, double demand_gpm) {
@@ -625,7 +654,94 @@ void MOCSolver::initGrid() {
         if (ns.input.type == NodeType::SurgeReliefValve) {
             ns.valve_position = 0.0; // Starts closed
         }
+        ns.pdd_ref_head_drop_ft = std::max(0.0, getInitialHead(ns) - ns.input.elevation);
         if (ns.input.type == NodeType::Pump) {
+            if (ns.input.pump_curve.size() >= 2) {
+                std::vector<std::pair<double, double>> pts = ns.input.pump_curve;
+                std::sort(pts.begin(), pts.end(), [](const auto& a, const auto& b) {
+                    return a.first < b.first;
+                });
+                std::vector<std::pair<double, double>> dedup;
+                dedup.reserve(pts.size());
+                for (const auto& pt : pts) {
+                    if (pt.first < -1e-9 || !std::isfinite(pt.first) || !std::isfinite(pt.second)) {
+                        continue;
+                    }
+                    const double q_clean = std::max(0.0, pt.first);
+                    if (!dedup.empty() && std::abs(dedup.back().first - q_clean) <= 1e-6) {
+                        dedup.back().second = pt.second;
+                    } else {
+                        dedup.emplace_back(q_clean, pt.second);
+                    }
+                }
+                if (dedup.size() >= 2 && dedup.front().second > 1e-6) {
+                    ns.sorted_pump_curve = dedup;
+                    ns.has_custom_pump_curve = true;
+                    const auto& mid_pt = dedup[dedup.size() / 2];
+                    if (ns.input.design_flow <= 0.0 || ns.input.design_head <= 0.0) {
+                        ns.input.design_flow = std::max(1.0, mid_pt.first);
+                        ns.input.design_head = std::max(1.0, mid_pt.second);
+                    }
+                    const double Q_D = std::max(1.0, ns.input.design_flow);
+
+                    // EPANET 3-point power-law curve: H(Q) = A - B * Q^C when Q0 == 0 and H0 > H1 > H2 >= 0
+                    if (dedup.size() == 3 &&
+                        dedup[0].first <= 1e-6 &&
+                        dedup[1].first > 1e-6 &&
+                        dedup[2].first > dedup[1].first + 1e-6 &&
+                        dedup[0].second > dedup[1].second + 1e-6 &&
+                        dedup[1].second > dedup[2].second + 1e-6 &&
+                        dedup[2].second >= 0.0) {
+                        const double A = dedup[0].second;
+                        const double ratio_h = (A - dedup[2].second) / (A - dedup[1].second);
+                        const double ratio_q = dedup[2].first / dedup[1].first;
+                        const double C = std::clamp(std::log(ratio_h) / std::log(ratio_q), 0.05, 10.0);
+                        const double B = (A - dedup[1].second) / std::pow(dedup[1].first, C);
+                        ns.custom_pump_power_law = true;
+                        ns.pump_curve_a = A;
+                        ns.pump_curve_b = B;
+                        ns.pump_curve_c = C;
+                        ns.pump_runout_q_gpm = (B > 1e-12) ? std::pow(A / B, 1.0 / C) : (2.0 * dedup[2].first);
+                    } else {
+                        ns.custom_pump_power_law = false;
+                        // Shutoff head at Q = 0
+                        if (dedup[0].first <= 1e-6) {
+                            ns.pump_curve_a = dedup[0].second;
+                        } else {
+                            const double dq = dedup[1].first - dedup[0].first;
+                            const double slope0 = (dq > 1e-9) ? (dedup[1].second - dedup[0].second) / dq : 0.0;
+                            ns.pump_curve_a = std::max(dedup[0].second, dedup[0].second - slope0 * dedup[0].first);
+                        }
+                        // Runout flow where H_rated(Q) = 0
+                        double q_runout = 2.0 * dedup.back().first;
+                        bool found_zero = false;
+                        for (std::size_t k = 1; k < dedup.size(); ++k) {
+                            if (dedup[k].second <= 0.0 && dedup[k - 1].second > 0.0) {
+                                const double dh = dedup[k - 1].second - dedup[k].second;
+                                const double frac = (dh > 1e-12) ? (dedup[k - 1].second / dh) : 1.0;
+                                q_runout = dedup[k - 1].first + frac * (dedup[k].first - dedup[k - 1].first);
+                                found_zero = true;
+                                break;
+                            }
+                        }
+                        if (!found_zero) {
+                            const std::size_t m_sz = dedup.size();
+                            const double dq_last = dedup[m_sz - 1].first - dedup[m_sz - 2].first;
+                            const double dh_last = dedup[m_sz - 2].second - dedup[m_sz - 1].second;
+                            if (dq_last > 1e-9 && dh_last > 1e-9) {
+                                q_runout = dedup[m_sz - 1].first + dedup[m_sz - 1].second * (dq_last / dh_last);
+                            } else {
+                                q_runout = std::max(dedup.back().first * 1.5, 2.0 * Q_D);
+                            }
+                        }
+                        ns.pump_runout_q_gpm = std::max(dedup[0].first + 1e-3, q_runout);
+                    }
+                    ns.pump_theta_runout = std::clamp(
+                        std::atan2(ns.pump_runout_q_gpm / Q_D, 1.0),
+                        0.05,
+                        (M_PI_ / 2.0) - 1e-4);
+                }
+            }
             double q_d = ns.input.design_flow;
             double h_d = ns.input.design_head;
             double eff = std::max(0.01, ns.input.efficiency);
@@ -719,6 +835,11 @@ void MOCSolver::initGrid() {
                    / (p.length * vel_init * vel_init);
         }
         ps.f = std::max(0.001, std::min(f_calc, 0.5));
+        {
+            const double safe_c = std::max(p.roughness, 1e-4);
+            ps.hw_f_coeff = (10.44 * ps.D * 2.0 * G_FT_S2 * std::pow(ps.area / GPM_TO_CFS, 1.852))
+                          / (std::pow(safe_c, 1.852) * std::pow(d_in, 4.871));
+        }
         const double Hf_minor = std::max(0.0, p.minor_loss) * vel_init * vel_init / (2.0 * G_FT_S2);
         const double Hf_pipe = Hf_pipe_hw + Hf_minor;
 
@@ -1101,10 +1222,12 @@ void MOCSolver::stepMOC() {
         const auto& pipe_input = pipe_inputs_[i];
         const double k_u = unsteadyFrictionScale(ps, B);
 
-        // ── IIR low-pass filter (BrunoneIIR only) ─────────────────────────
-        if (friction_model_ == TransientFrictionModel::BrunoneIIR) {
+        // ── IIR low-pass filter (BrunoneIIR / VardyBrownIIR) ──────────────
+        if (friction_model_ == TransientFrictionModel::BrunoneIIR ||
+            friction_model_ == TransientFrictionModel::VardyBrownIIR) {
+            const double alpha_clamped = std::min(1.0, alpha_filt);
             for (int j = 0; j < N; ++j) {
-                ps.V_filtered[j] += (ps.V[j] - ps.V_filtered[j]) * alpha_filt;
+                ps.V_filtered[j] += (ps.V[j] - ps.V_filtered[j]) * alpha_clamped;
             }
         }
 
@@ -1122,7 +1245,9 @@ void MOCSolver::stepMOC() {
             }
 
             const double R_A = steadyFrictionResistance(ps, pipe_input, dx_char, V_L);
-            const double R_B = steadyFrictionResistance(ps, pipe_input, dx_char, V_R);
+            const double R_B = (std::abs(V_R - V_L) <= 1e-9)
+                ? R_A
+                : steadyFrictionResistance(ps, pipe_input, dx_char, V_R);
             const double usf_A = unsteadyFrictionHeadTerm(ps, k_u, j - 1, V_L, dx_grid);
             const double usf_B = unsteadyFrictionHeadTerm(ps, k_u, j + 1, V_R, dx_grid);
 
@@ -1371,7 +1496,7 @@ void MOCSolver::stepMOC() {
             // Store transient metrics
             const double H_g_abs_new = ns.gas_constant /
                 std::pow(std::max(ns.gas_volume_ft3, 1e-9), n.polytropic_n);
-            ns.gas_pressure_psi = (H_g_abs_new - 33.9) * 0.433;
+            ns.gas_pressure_psi = (H_g_abs_new - 33.9) / psi_to_ft_;
             ns.tank_flow_gpm = Q_net / GPM_TO_CFS;
             break;
         }
@@ -1554,7 +1679,7 @@ void MOCSolver::stepMOC() {
                 ns.air_loss_rate_gpm = Q_air_cfs * 448.831;
                 ns.air_cumulative_loss_gal += (dM_out / std::max(rho_atm, 1e-12)) * 7.48052;
                 const double H_pocket_abs = std::max(1e-6, p_pocket / RHO_WATER_G);
-                ns.gas_pressure_psi = (H_pocket_abs - H_ATM_FT) * 0.433;
+                ns.gas_pressure_psi = (H_pocket_abs - H_ATM_FT) / psi_to_ft_;
             }
             ns.actual_demand = n.demand;
             break;
@@ -2311,11 +2436,11 @@ void MOCSolver::stepMOC() {
                         double v = Q_sol / Q_D_cfs;
                         double theta = std::atan2(v, alpha);
                         double wh, wb;
-                        getSuterCoefficients(spec_speed, theta, wh, wb);
+                        evalPumpSuterCoefficients(ns, theta, wh, wb);
 
                         double d_theta = 1e-5;
                         double wh_plus, wb_plus;
-                        getSuterCoefficients(spec_speed, theta + d_theta, wh_plus, wb_plus);
+                        evalPumpSuterCoefficients(ns, theta + d_theta, wh_plus, wb_plus);
                         double dwh_dtheta = (wh_plus - wh) / d_theta;
 
                         double alpha2_v2 = alpha * alpha + v * v;
@@ -2358,11 +2483,11 @@ void MOCSolver::stepMOC() {
                         double v = Q_sol / Q_D_cfs;
                         double theta = std::atan2(v, alpha);
                         double wh, wb;
-                        getSuterCoefficients(spec_speed, theta, wh, wb);
+                        evalPumpSuterCoefficients(ns, theta, wh, wb);
 
                         double d_theta = 1e-5;
                         double wh_plus, wb_plus;
-                        getSuterCoefficients(spec_speed, theta + d_theta, wh_plus, wb_plus);
+                        evalPumpSuterCoefficients(ns, theta + d_theta, wh_plus, wb_plus);
                         double dwh_dtheta = (wh_plus - wh) / d_theta;
                         double dwb_dtheta = (wb_plus - wb) / d_theta;
 
@@ -2537,7 +2662,7 @@ void MOCSolver::stepMOC() {
                 } else {
                     // Multi-pipe pump: approximate with static head rise
                     const double H_base = getInitialHead(ns);
-                    const double alpha_hp = (4.0 / 3.0) * H_D;
+                    const double alpha_hp = ns.has_custom_pump_curve ? ns.pump_curve_a : (4.0 / 3.0) * H_D;
                     for (int pi : in_pipes)  set_downstream(pi, std::max(H_vap, H_base - alpha_hp * s2));
                     for (int pi : out_pipes) set_upstream  (pi, std::max(H_vap, H_base + alpha_hp * s2));
 
@@ -2593,9 +2718,34 @@ void MOCSolver::stepMOC() {
                 sum_AB_C += AB * bndry[pi].C_M;
                 sum_AB   += AB;
             }
-            const double H_candidate = (sum_AB > 1e-12)
-                ? (sum_AB_C - Q_dem) / sum_AB
-                : getInitialHead(ns);
+
+            double H_candidate = getInitialHead(ns);
+            double actual_demand_gpm = n.demand;
+            const bool use_pdd = (pressure_dependent_demand_ || n.pressure_dependent_demand) &&
+                (n.type != NodeType::InflowNode) &&
+                (Q_dem > 1e-12) &&
+                (ns.pdd_ref_head_drop_ft > 1e-6);
+
+            if (sum_AB > 1e-12) {
+                if (use_pdd) {
+                    // Orifice emitter PDD: Q_out(H_P) = K_e * sqrt(max(0, H_P - z)),
+                    // where K_e = Q_dem / sqrt(H_0 - z).
+                    const double C_net = sum_AB_C - sum_AB * n.elevation;
+                    if (C_net <= 0.0) {
+                        // Sub-atmospheric pressure at customer tap: orifice closes (zero backflow)
+                        H_candidate = sum_AB_C / sum_AB;
+                        actual_demand_gpm = 0.0;
+                    } else {
+                        const double K_e = Q_dem / std::sqrt(ns.pdd_ref_head_drop_ft);
+                        const double disc = K_e * K_e + 4.0 * sum_AB * C_net;
+                        const double x_sqrt = (2.0 * C_net) / (K_e + std::sqrt(std::max(0.0, disc)));
+                        H_candidate = n.elevation + x_sqrt * x_sqrt;
+                        actual_demand_gpm = (K_e * x_sqrt) / GPM_TO_CFS;
+                    }
+                } else {
+                    H_candidate = (sum_AB_C - Q_dem) / sum_AB;
+                }
+            }
             double H_P = H_candidate;
 
             if (cavitation_model_ == CavitationModel::DVCM) {
@@ -2668,7 +2818,7 @@ void MOCSolver::stepMOC() {
 
             for (int pi : in_pipes)  set_downstream(pi, H_P);
             for (int pi : out_pipes) set_upstream  (pi, H_P);
-            ns.actual_demand = n.demand;
+            ns.actual_demand = actual_demand_gpm;
             break;
         }
 
@@ -2685,7 +2835,7 @@ void MOCSolver::stepMOC() {
     // Update cavity-state scaffolding from the committed hydraulic state.
     // This tracks transitions only; cavity volume remains a placeholder until
     // DVCM integration is implemented in a later phase.
-    const double P_vapor = p_vapor_ / PSI_TO_FT;
+    const double P_vapor = p_vapor_ / psi_to_ft_;
     for (int ni = 0; ni < static_cast<int>(nodes_.size()); ++ni) {
         auto& ns = nodes_[ni];
         const auto& n = ns.input;
@@ -2727,7 +2877,7 @@ void MOCSolver::stepMOC() {
             H = pipes_[out_p[0]].H.front();
         }
 
-        const double P_psi = (H - n.elevation) / PSI_TO_FT;
+        const double P_psi = (H - n.elevation) / psi_to_ft_;
         const bool is_cavity_active = (P_psi <= P_vapor);
         const bool collapsed_this_step = ns.cavity_active && !is_cavity_active;
         ns.cavity_collapsed_this_step = collapsed_this_step;
@@ -2804,6 +2954,90 @@ void MOCSolver::getSuterCoefficients(double specific_speed, double theta, double
 
     wh = table->wh[idx1] * (1.0 - frac) + table->wh[idx2] * frac;
     wb = table->wb[idx1] * (1.0 - frac) + table->wb[idx2] * frac;
+}
+
+double MOCSolver::evalCustomPumpRatedHeadFt(const NodeState& ns, double q_gpm) {
+    if (!ns.has_custom_pump_curve) {
+        const double H_D = std::max(1.0, ns.input.design_head);
+        const double Q_D = std::max(1.0, ns.input.design_flow);
+        const double r = std::max(0.0, q_gpm) / Q_D;
+        return (4.0 / 3.0) * H_D - (1.0 / 3.0) * H_D * r * r;
+    }
+    const double q = std::max(0.0, q_gpm);
+    if (ns.custom_pump_power_law) {
+        return ns.pump_curve_a - ns.pump_curve_b * std::pow(q, ns.pump_curve_c);
+    }
+    const auto& pts = ns.sorted_pump_curve;
+    if (pts.empty()) {
+        return 0.0;
+    }
+    if (q <= pts.front().first) {
+        if (pts.front().first <= 1e-6) {
+            return pts.front().second;
+        }
+        const double frac = q / pts.front().first;
+        return ns.pump_curve_a + frac * (pts.front().second - ns.pump_curve_a);
+    }
+    for (std::size_t k = 1; k < pts.size(); ++k) {
+        if (q <= pts[k].first) {
+            const double dq = pts[k].first - pts[k - 1].first;
+            if (dq <= 1e-12) return pts[k].second;
+            const double frac = (q - pts[k - 1].first) / dq;
+            return pts[k - 1].second + frac * (pts[k].second - pts[k - 1].second);
+        }
+    }
+    // Past last tabulated point: linear decay to runout flow
+    const double q_last = pts.back().first;
+    const double h_last = pts.back().second;
+    if (h_last <= 0.0) {
+        return h_last;
+    }
+    const double dq_ro = std::max(1e-6, ns.pump_runout_q_gpm - q_last);
+    return h_last * (1.0 - (q - q_last) / dq_ro);
+}
+
+void MOCSolver::evalPumpSuterCoefficients(const NodeState& ns, double theta, double& wh, double& wb) {
+    if (!ns.has_custom_pump_curve) {
+        getSuterCoefficients(ns.input.specific_speed, theta, wh, wb);
+        return;
+    }
+
+    double wh_s = 0.0;
+    getSuterCoefficients(ns.input.specific_speed, theta, wh_s, wb);
+
+    double ang = std::fmod(theta, 2.0 * M_PI_);
+    if (ang < 0.0) ang += 2.0 * M_PI_;
+
+    double theta_z1 = 72.0 * M_PI_ / 180.0;
+    double theta_z2 = 258.75 * M_PI_ / 180.0;
+    double wh0_suter = 1.35;
+    if (ns.input.specific_speed > 5500.0) {
+        theta_z1 = 71.25 * M_PI_ / 180.0;
+        theta_z2 = 258.0 * M_PI_ / 180.0;
+        wh0_suter = 2.20;
+    } else if (ns.input.specific_speed > 2700.0) {
+        theta_z1 = 72.0 * M_PI_ / 180.0;
+        theta_z2 = (255.0 + 15.0 * (0.05 / 0.23)) * M_PI_ / 180.0;
+        wh0_suter = 1.65;
+    }
+
+    const double H_D = std::max(1.0, ns.input.design_head);
+    const double Q_D = std::max(1.0, ns.input.design_flow);
+
+    if (ang <= ns.pump_theta_runout) {
+        const double c = std::cos(ang);
+        const double q_gpm = Q_D * std::tan(ang);
+        const double h_rated = std::max(0.0, evalCustomPumpRatedHeadFt(ns, q_gpm));
+        wh = (c * c / H_D) * h_rated;
+    } else if (ang <= theta_z2) {
+        const double denom = std::max(1e-6, theta_z2 - ns.pump_theta_runout);
+        const double theta_s = theta_z1 + (ang - ns.pump_theta_runout) * (theta_z2 - theta_z1) / denom;
+        double wb_unused = 0.0;
+        getSuterCoefficients(ns.input.specific_speed, theta_s, wh, wb_unused);
+    } else {
+        const double scale_q4 = (ns.pump_curve_a / H_D) / wh0_suter;
+        wh = wh_s * scale_q4;
+    }
 }
 
 void MOCSolver::buildPipeGridElevations(PipeState& ps, const PipeInput& p) const {
@@ -2893,12 +3127,17 @@ double MOCSolver::darcyFFromHazenWilliamsAtVelocity(
         return std::max(0.001, std::min(fallback_f, 0.5));
     }
 
-    const double d_in = std::max(p.diameter, 1e-2);
-    const double Q_gpm = vel * ps.area / GPM_TO_CFS;
-    const double Hf_pipe_hw = (10.44 * p.length * std::pow(Q_gpm, 1.852))
-        / (std::pow(p.roughness, 1.852) * std::pow(d_in, 4.871));
-    const double f_calc = (Hf_pipe_hw * ps.D * 2.0 * G_FT_S2)
-        / (p.length * vel * vel);
+    double f_calc;
+    if (ps.hw_f_coeff > 0.0) {
+        f_calc = ps.hw_f_coeff * std::exp(-0.148 * std::log(vel));
+    } else {
+        const double d_in = std::max(p.diameter, 1e-2);
+        const double Q_gpm = vel * ps.area / GPM_TO_CFS;
+        const double Hf_pipe_hw = (10.44 * p.length * std::pow(Q_gpm, 1.852))
+            / (std::pow(p.roughness, 1.852) * std::pow(d_in, 4.871));
+        f_calc = (Hf_pipe_hw * ps.D * 2.0 * G_FT_S2)
+            / (p.length * vel * vel);
+    }
     return std::max(0.001, std::min(f_calc, 0.5));
 }
 
@@ -2920,20 +3159,46 @@ double MOCSolver::unsteadyFrictionScale(const PipeState& ps, double B) const {
         case TransientFrictionModel::QuasiSteady:
             return 0.0;
         case TransientFrictionModel::Vitkovsky:
-        case TransientFrictionModel::BrunoneIIR:
+        case TransientFrictionModel::BrunoneIIR: {
+            // Legacy formulation preserved for archived C++/Python benchmark baselines
+            double k_Bru_eff;
+            if (k_Bru_ < 0.0) {
+                const int    mid    = ps.num_nodes / 2;
+                const double Re     = std::abs(ps.V[mid]) * ps.D / NU_FT2_S;
+                const double C_star = Re > 100.0 ? 7.41 / std::pow(Re, 0.352) : 0.0;
+                k_Bru_eff = C_star / std::sqrt(M_PI_);
+            } else {
+                k_Bru_eff = k_Bru_;
+            }
+            return k_Bru_eff * B * (dt_ / 0.01);
+        }
+        case TransientFrictionModel::VardyBrownIIR:
+        case TransientFrictionModel::VitkovskyCorrected:
             break;
     }
 
     double k_Bru_eff;
     if (k_Bru_ < 0.0) {
-        const int    mid   = ps.num_nodes / 2;
-        const double Re    = std::abs(ps.V[mid]) * ps.D / NU_FT2_S;
-        const double C_star = Re > 100.0 ? 7.41 / std::pow(Re, 0.352) : 0.0;
-        k_Bru_eff = C_star / std::sqrt(M_PI_);
+        // Vardy & Brown (1995) shear decay coefficient C* and Brunone coefficient k = sqrt(C*) / 2
+        const int    mid = ps.num_nodes / 2;
+        const double Re  = std::abs(ps.V[mid]) * ps.D / NU_FT2_S;
+        if (Re < 1.0) {
+            k_Bru_eff = 0.0;
+        } else if (Re < 2000.0) {
+            k_Bru_eff = 0.5 * std::sqrt(0.00476);
+        } else {
+            const double kappa  = std::log10(14.3 / std::pow(Re, 0.05));
+            const double C_star = 7.41 / std::pow(Re, kappa);
+            k_Bru_eff = 0.5 * std::sqrt(C_star);
+        }
     } else {
         k_Bru_eff = k_Bru_;
     }
-    return k_Bru_eff * B * (dt_ / 0.01);
+    if (friction_model_ == TransientFrictionModel::VardyBrownIIR) {
+        const double alpha = (usf_tau_ > 0.0) ? std::min(1.0, dt_ / usf_tau_) : 0.0;
+        return k_Bru_eff * B * alpha;
+    }
+    return 0.5 * k_Bru_eff * B;
 }
 
 double MOCSolver::velocityGradientAt(
@@ -2967,6 +3232,15 @@ double MOCSolver::unsteadyFrictionHeadTerm(
             return 0.0;
         case TransientFrictionModel::BrunoneIIR:
             return k_u * (V_foot - ps.V_filtered[static_cast<std::size_t>(grid_index)]);
+        case TransientFrictionModel::VardyBrownIIR: {
+            const double dv_lag = V_foot - ps.V_filtered[static_cast<std::size_t>(grid_index)];
+            // Passivity guard: unsteady wall shear opposes acceleration in the flow direction
+            // and never acts as negative resistance (V_foot * dH_u >= 0).
+            if (V_foot * dv_lag <= 0.0) {
+                return 0.0;
+            }
+            return k_u * dv_lag;
+        }
         case TransientFrictionModel::Vitkovsky: {
             if (ps.V_prev.empty()) {
                 return 0.0;
@@ -2977,6 +3251,18 @@ double MOCSolver::unsteadyFrictionHeadTerm(
             const double dV_dx = velocityGradientAt(ps, grid_index, dx);
             const double convective = V_sign * std::abs(dV_dx);
             const double vit_residual = temporal - ps.a_wave * convective * dt_;
+            return k_u * vit_residual;
+        }
+        case TransientFrictionModel::VitkovskyCorrected: {
+            if (ps.V_prev.empty()) {
+                return 0.0;
+            }
+            const double V_sign = (V_foot >= 0.0) ? 1.0 : -1.0;
+            const double temporal =
+                V_foot - ps.V_prev[static_cast<std::size_t>(grid_index)];
+            const double dV_dx = velocityGradientAt(ps, grid_index, dx);
+            const double convective = V_sign * std::abs(dV_dx);
+            const double vit_residual = temporal + ps.a_wave * convective * dt_;
             return k_u * vit_residual;
         }
     }
@@ -3079,8 +3365,8 @@ void MOCSolver::recordStep(SimResults& results) const {
             H = pipes_[out_p[0]].H.front();
         }
 
-        const double P_psi   = (H - n.elevation) / PSI_TO_FT;
-        const double P_vapor = p_vapor_ / PSI_TO_FT;
+        const double P_psi   = (H - n.elevation) / psi_to_ft_;
+        const double P_vapor = p_vapor_ / psi_to_ft_;
 
         if (std::isnan(H) || std::isinf(H)) {
             throw std::runtime_error("Numerical instability: NaN/Inf detected in head for node '" + n.id + "'");
@@ -3175,7 +3461,7 @@ void MOCSolver::recordStep(SimResults& results) const {
                 cavity_active_row.reserve(idx_it->second.size());
             }
 
-            const double P_vapor_psi = p_vapor_ / PSI_TO_FT;
+            const double P_vapor_psi = p_vapor_ / psi_to_ft_;
 
             for (int j : idx_it->second) {
                 const double Hj = ps.H[j];
@@ -3188,7 +3474,7 @@ void MOCSolver::recordStep(SimResults& results) const {
                     throw std::runtime_error(
                         "Numerical instability: NaN/Inf detected in profile velocity for pipe '" + pipe_id + "'");
                 }
-                const double P_psi = (Hj - zj) / PSI_TO_FT;
+                const double P_psi = (Hj - zj) / psi_to_ft_;
                 head_row.push_back(Hj);
                 pressure_row.push_back(P_psi);
                 velocity_row.push_back(ps.V[j]);
@@ -3243,8 +3529,9 @@ SimResults MOCSolver::run(double total_time_s, double dt,
         throw std::invalid_argument("profile_stride must be >= 1");
     }
 
-    dt_      = dt;
-    p_vapor_ = p_vapor_psi * PSI_TO_FT; // convert psi → ft
+    dt_          = dt;
+    p_vapor_psi_ = p_vapor_psi;
+    p_vapor_     = p_vapor_psi * psi_to_ft_; // convert psi → ft
     if (cavitation_model.has_value()) {
         cavitation_model_ = *cavitation_model;
     }
@@ -3549,10 +3836,8 @@ StepSnapshot MOCSolver::capture_step_snapshot() const {
         node.id = n.id;
         node.type = nodeTypeToStr(n.type);
 
-        auto in_it = node_inflow_pipes_.find(n.id);
-        auto out_it = node_outflow_pipes_.find(n.id);
-        const auto& in_pipes = (in_it != node_inflow_pipes_.end()) ? in_it->second : std::vector<int>{};
-        const auto& out_pipes = (out_it != node_outflow_pipes_.end()) ? out_it->second : std::vector<int>{};
+        const auto& in_pipes = ns.inflow_pipes;
+        const auto& out_pipes = ns.outflow_pipes;
 
         double upH = getInitialHead(ns);
         double downH = getInitialHead(ns);
@@ -3572,9 +3857,9 @@ StepSnapshot MOCSolver::capture_step_snapshot() const {
 
         node.upstream_head_ft = upH;
         node.downstream_head_ft = downH;
-        node.upstream_pressure_psi = (upH - n.elevation) / PSI_TO_FT;
-        node.downstream_pressure_psi = (downH - n.elevation) / PSI_TO_FT;
-        node.pressure_psi = (h - n.elevation) / PSI_TO_FT;
+        node.upstream_pressure_psi = (upH - n.elevation) / psi_to_ft_;
+        node.downstream_pressure_psi = (downH - n.elevation) / psi_to_ft_;
+        node.pressure_psi = (h - n.elevation) / psi_to_ft_;
 
         double node_flow_gpm = 0.0;
         if (!out_pipes.empty()) {
@@ -3589,7 +3874,7 @@ StepSnapshot MOCSolver::capture_step_snapshot() const {
         }
         node.flow_gpm = node_flow_gpm;
 
-        if (n.type == NodeType::InflowNode || n.type == NodeType::OutflowNode) {
+        if (n.type == NodeType::Junction || n.type == NodeType::InflowNode || n.type == NodeType::OutflowNode) {
             node.actual_demand_gpm = ns.actual_demand;
         }
 
