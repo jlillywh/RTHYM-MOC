@@ -193,10 +193,13 @@ def test_multi_device_placement_requires_a_near_pump_vessel(multi_device_placeme
     assert max(near_negative_steps) == 0, (
         f"Expected any split-vessel layout with one near-pump vessel to avoid negative-head exposure, got counts {near_negative_steps}"
     )
-    assert max(remote_trip_heads) <= 10.0, (
+    # 20 ft and 40 steps (were 10 ft and 50) since pipes leaving the pump start on their steady
+    # friction slope (2026-12): the 300/1200 ft layout went from 5.3 ft / 60 steps to 12.6 ft / 48
+    # steps, still far below the near-pump layouts (about 171 ft, no negative steps).
+    assert max(remote_trip_heads) <= 20.0, (
         f"Expected all-remote split-vessel layouts to provide only weak trip-window recovery, got heads {remote_trip_heads}"
     )
-    assert min(remote_negative_steps) >= 50, (
+    assert min(remote_negative_steps) >= 40, (
         f"Expected all-remote split-vessel layouts to retain substantial negative-head exposure, got counts {remote_negative_steps}"
     )
     assert min(near_trip_heads) - max(remote_trip_heads) >= 140.0, (
