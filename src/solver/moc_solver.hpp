@@ -441,6 +441,8 @@ public:
     // Build the MOC grid for ``dt`` and return Courant-adjusted wave speeds without
     // integrating the transient. Applies the configured distortion warn/error policy.
     GridReport get_grid_report(double dt);
+    // Grid of the current initGrid() (no re-initialisation); for live callers such as WASM.
+    GridReport current_grid_report() const { return buildGridReport(); }
 
     StepSnapshot capture_step_snapshot() const;
 

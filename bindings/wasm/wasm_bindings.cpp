@@ -86,6 +86,26 @@ emscripten::val convert_snapshot_to_val(const StepSnapshot& snapshot) {
 // Zero-FFI flat Float64Array snapshot view in registration order:
 //   [0] = num_nodes, [1] = num_links
 //   followed by num_nodes * 23 doubles, then num_links * 2 doubles.
+// Per-pipe grid from the last initGrid(): one object per pipe so the UI can warn
+// when the solver had to change a pipe's wave speed (too short for dt, or capped).
+emscripten::val get_pipe_grid_view(const MOCSolver& solver) {
+    const GridReport rep = solver.current_grid_report();
+    emscripten::val out = emscripten::val::array();
+    for (const auto& kv : rep.pipe_num_segments) {
+        const std::string& id = kv.first;
+        emscripten::val o = emscripten::val::object();
+        o.set("id", id);
+        o.set("lengthFt", rep.pipe_length_ft.at(id));
+        o.set("designWaveSpeedFps", rep.pipe_wave_speed_design_fps.at(id));
+        o.set("adjustedWaveSpeedFps", rep.pipe_wave_speed_adjusted_fps.at(id));
+        o.set("distortionPct", rep.pipe_distortion_pct.at(id));
+        o.set("segments", kv.second);
+        o.set("courant", rep.pipe_courant_number.at(id));
+        out.call<void>("push", o);
+    }
+    return out;
+}
+
 emscripten::val get_packed_step_snapshot_view(const MOCSolver& solver) {
     static std::vector<double> packed;
     const StepSnapshot snap = solver.capture_step_snapshot();
@@ -265,5 +285,6 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .function("get_step_results", +[](const MOCSolver& solver) {
             return convert_snapshot_to_val(solver.capture_step_snapshot());
         })
-        .function("get_packed_step_snapshot", &get_packed_step_snapshot_view);
+        .function("get_packed_step_snapshot", &get_packed_step_snapshot_view)
+        .function("get_pipe_grid", &get_pipe_grid_view);
 }
