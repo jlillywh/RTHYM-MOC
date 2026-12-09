@@ -140,6 +140,18 @@ struct PipeInput {
     double  youngs_modulus   = 0.0;    // psi  (0 = rigid, default wave speed)
     double  poissons_ratio   = 0.3;
 
+    // Viscoelastic pipe wall (plastic pipes such as PVC and HDPE): generalised Kelvin-Voigt
+    // creep, J(t) = J0 + Σ_k J_k·(1 − exp(−t/τ_k)) (Covas et al. 2005). The elastic part J0
+    // is youngs_modulus (wave speed); these are the retarded elements only. Empty = elastic
+    // wall (metal, concrete). Both lists have the same length.
+    std::vector<double> creep_compliance;   // J_k, 1/Pa (literature units)
+    std::vector<double> retardation_times;  // τ_k, s
+    void add_creep_element(double compliance_per_pa, double retardation_time_s) {
+        creep_compliance.push_back(compliance_per_pa);
+        retardation_times.push_back(retardation_time_s);
+    }
+    void clear_creep() { creep_compliance.clear(); retardation_times.clear(); }
+
     // Optional piecewise-linear survey (chainage_ft from from_node, elevation_ft).
     // Empty → linear interpolation between from_node and to_node elevations.
     std::vector<std::pair<double, double>> elevation_profile;
@@ -296,6 +308,20 @@ struct PipeState {
     std::vector<double> vb_v_last;  // V at the last y_k update      [num_nodes]
     std::vector<double> vb_sum;     // Σ_k y_k at each grid point    [num_nodes]
     double vb_coeff = 0.0;          // B·Δt·16ν/D² : head term = vb_coeff · Σ_k y_k
+    // Viscoelastic wall (retarded hoop strain, Kelvin-Voigt elements). Built lazily on the
+    // first step from the steady heads (the strain reference H0).
+    bool   ve_on = false;
+    std::vector<double> ve_J;       // J_k in 1/psf                  [elements]
+    std::vector<double> ve_decay;   // exp(−Δt/τ_k)                  [elements]
+    std::vector<double> ve_A;       // J_k·(1 − τ_k(1 − e_k)/Δt)     [elements]
+    std::vector<double> ve_Bf;      // J_k·(τ_k(1 − e_k)/Δt − e_k)   [elements]
+    std::vector<double> ve_eps;     // ε_k at each grid point         [num_nodes * elements]
+    std::vector<double> ve_H0;      // strain reference head (ft)     [num_nodes]
+    double ve_kappa = 0.0;          // hoop stress per ft of head: α·γ·D/(2e)  (psf/ft)
+    double ve_G     = 0.0;          // 2a²/g (ft): head change per unit of strain change
+    double ve_SA    = 0.0;          // Σ_k ve_A
+    double ve_scale = 1.0;          // 1/(1 + ve_G·ve_SA·ve_kappa)
+    double ve_dt    = 0.0;          // Δt the coefficients were built for
     std::vector<double> z;          // ground elevation (ft) at each grid point [num_nodes]
     bool has_terrain_elevation = false; // survey table or sloping endpoint elevations
     std::vector<PipeSegmentState> segments; // cavity state per grid index [num_nodes]
@@ -549,6 +575,11 @@ private:
     double unsteadyFrictionScale(const PipeState& ps, double B) const;
     void buildVardyBrownKernel(PipeState& ps, double B) const;
     static void advanceVardyBrownState(PipeState& ps);
+    // Viscoelastic wall: build state, head shift at grid point j, and strain update.
+    void buildViscoelasticState(PipeState& ps, const PipeInput& p) const;
+    void buildViscoelasticCoefficients(PipeState& ps, const PipeInput& p) const;
+    static double viscoelasticShift(const PipeState& ps, int j);
+    static void advanceViscoelasticState(PipeState& ps, const std::vector<double>& H_new);
     static double velocityGradientAt(const PipeState& ps, int grid_index, double dx);
     static double darcyFFromHazenWilliamsAtVelocity(
         const PipeState& ps,

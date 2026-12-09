@@ -1218,14 +1218,24 @@ void MOCSolver::stepMOC() {
         const double dx_grid = ps.L / (N - 1);
         const double dx_char = ps.a_wave * dt_;
         const double Cr = ps.a_wave * dt_ / dx_grid;
-        const double B  = ps.a_wave / g;               // ft·s/ft² = s/ft
+        const double B_el = ps.a_wave / g;             // ft·s/ft² = s/ft
         const auto& pipe_input = pipe_inputs_[i];
-        const double k_u = unsteadyFrictionScale(ps, B);
+        const double k_u = unsteadyFrictionScale(ps, B_el);
+
+        // ── Viscoelastic wall: the retarded strain adds (2a²/g)·Δε_r to each C± head
+        // balance at the target point; solved implicitly it scales C± and B by ve_scale.
+        if (!pipe_input.creep_compliance.empty() && ps.ve_H0.size() != static_cast<std::size_t>(N)) {
+            buildViscoelasticState(ps, pipe_input);
+        } else if (ps.ve_on && ps.ve_dt != dt_) {
+            buildViscoelasticCoefficients(ps, pipe_input); // Δt changed: keep the strain history
+        }
+        const double ve_s = ps.ve_on ? ps.ve_scale : 1.0;
+        const double B  = B_el * ve_s;                 // characteristic impedance incl. creep
 
         // ── Vardy-Brown convolution state (sum-of-exponentials recursion) ──
         if (friction_model_ == TransientFrictionModel::VardyBrownIIR) {
             if (ps.vb_v_last.size() != static_cast<std::size_t>(N)) {
-                buildVardyBrownKernel(ps, B);
+                buildVardyBrownKernel(ps, B_el);
             }
             advanceVardyBrownState(ps);
         }
@@ -1258,8 +1268,13 @@ void MOCSolver::stepMOC() {
             const double usf_A = unsteadyFrictionHeadTerm(ps, k_u, j - 1, V_L, dx_grid);
             const double usf_B = unsteadyFrictionHeadTerm(ps, k_u, j + 1, V_R, dx_grid);
 
-            const double C_P = H_L + B*V_L  - (R_A*V_L*std::abs(V_L) + usf_A);
-            const double C_M = H_R - B*V_R  + (R_B*V_R*std::abs(V_R) + usf_B);
+            double C_P = H_L + B_el*V_L  - (R_A*V_L*std::abs(V_L) + usf_A);
+            double C_M = H_R - B_el*V_R  + (R_B*V_R*std::abs(V_R) + usf_B);
+            if (ps.ve_on) {
+                const double shift = viscoelasticShift(ps, j);
+                C_P = ve_s * (C_P - shift);
+                C_M = ve_s * (C_M - shift);
+            }
 
             double Hj = (C_P + C_M) / 2.0;
             double Vj = (C_P - C_M) / (2.0 * B);
@@ -1323,8 +1338,12 @@ void MOCSolver::stepMOC() {
 
         bndry[i].area = ps.area;
         bndry[i].B    = B;
-        bndry[i].C_P  = H_L_down + B*V_L_down - (R_up*V_L_down*std::abs(V_L_down) + damp_up);
-        bndry[i].C_M  = H_R_up   - B*V_R_up   + (R_dn*V_R_up*std::abs(V_R_up) + damp_dn);
+        bndry[i].C_P  = H_L_down + B_el*V_L_down - (R_up*V_L_down*std::abs(V_L_down) + damp_up);
+        bndry[i].C_M  = H_R_up   - B_el*V_R_up   + (R_dn*V_R_up*std::abs(V_R_up) + damp_dn);
+        if (ps.ve_on) {
+            bndry[i].C_P = ve_s * (bndry[i].C_P - viscoelasticShift(ps, N - 1));
+            bndry[i].C_M = ve_s * (bndry[i].C_M - viscoelasticShift(ps, 0));
+        }
     }
 
     // ── Node boundary conditions ──────────────────────────────────────────────
@@ -2834,6 +2853,7 @@ void MOCSolver::stepMOC() {
 
     // Commit new state
     for (int i = 0; i < num_pipes; ++i) {
+        if (pipes_[i].ve_on) advanceViscoelasticState(pipes_[i], newH[i]);
         pipes_[i].V_prev = pipes_[i].V;
         pipes_[i].H.swap(newH[i]);
         pipes_[i].V.swap(newV[i]);
@@ -3251,6 +3271,81 @@ void MOCSolver::buildVardyBrownKernel(PipeState& ps, double B) const {
     ps.vb_v_last.assign(ps.V.begin(), ps.V.end());
     ps.vb_sum.assign(static_cast<std::size_t>(N), 0.0);
     ps.vb_coeff = B * dt_ * 16.0 * NU_FT2_S / (ps.D * ps.D);
+}
+
+// ── Viscoelastic pipe wall (Covas et al. 2005; Bergant et al. 2008) ───────────
+// Continuity: ∂H/∂t + (a²/gA)·∂Q/∂x + (2a²/g)·∂ε_r/∂t = 0, with the retarded hoop
+// strain ε_r = Σ_k ε_k and dε_k/dt = (J_k·F − ε_k)/τ_k, F = α·γ·D/(2e)·(H − H0).
+// Each element is integrated exactly for F linear over the step:
+//   ε_k(t) = A_k·F(t) + J_k·F(t−Δt)·(τ_k(1−e_k)/Δt − e_k) + e_k·ε_k(t−Δt),
+//   A_k = J_k·(1 − τ_k(1−e_k)/Δt),  e_k = exp(−Δt/τ_k).
+// Along C±, ∫(2a²/g)·∂ε_r/∂t dt ≈ (2a²/g)·(ε_r(P,t) − ε_r(P,t−Δt)), which is linear in
+// H_P, so H_P = ve_scale·(C± − shift) ∓ ve_scale·B·V_P (shift from viscoelasticShift).
+void MOCSolver::buildViscoelasticState(PipeState& ps, const PipeInput& p) const {
+    buildViscoelasticCoefficients(ps, p);
+    const std::size_t N = static_cast<std::size_t>(ps.num_nodes);
+    ps.ve_H0.assign(ps.H.begin(), ps.H.end());   // steady heads: zero retarded strain
+    ps.ve_eps.assign(N * ps.ve_J.size(), 0.0);
+}
+
+void MOCSolver::buildViscoelasticCoefficients(PipeState& ps, const PipeInput& p) const {
+    if (p.creep_compliance.size() != p.retardation_times.size()) {
+        throw std::invalid_argument("Pipe " + p.id + ": creep_compliance and retardation_times differ in length");
+    }
+    constexpr double PA_PER_PSF = 47.880259;
+    ps.ve_J.clear(); ps.ve_decay.clear(); ps.ve_A.clear(); ps.ve_Bf.clear();
+    for (std::size_t k = 0; k < p.creep_compliance.size(); ++k) {
+        const double J_pa = p.creep_compliance[k];
+        const double tau = p.retardation_times[k];
+        if (!(J_pa >= 0.0) || !std::isfinite(J_pa) || !(tau > 0.0) || !std::isfinite(tau)) {
+            throw std::invalid_argument("Pipe " + p.id + ": creep values must be J >= 0 and tau > 0");
+        }
+        if (J_pa == 0.0) continue;
+        const double J = J_pa * PA_PER_PSF;          // 1/Pa → 1/psf
+        const double e = std::exp(-dt_ / tau);
+        const double r = tau * (1.0 - e) / dt_;
+        ps.ve_J.push_back(J);
+        ps.ve_decay.push_back(e);
+        ps.ve_A.push_back(J * (1.0 - r));
+        ps.ve_Bf.push_back(J * (r - e));
+    }
+    ps.ve_on = !ps.ve_J.empty();
+    ps.ve_dt = dt_;
+    if (!ps.ve_on) return;
+    const double d_over_e = std::max(p.diameter, 1e-2) / std::max(p.wall_thickness, 1e-2);
+    const double alpha = 1.0 - p.poissons_ratio * p.poissons_ratio; // as in the wave speed
+    ps.ve_kappa = alpha * RHO_WATER_G * d_over_e / 2.0;
+    ps.ve_G = 2.0 * ps.a_wave * ps.a_wave / G_FT_S2;
+    ps.ve_SA = 0.0;
+    for (double A : ps.ve_A) ps.ve_SA += A;
+    ps.ve_scale = 1.0 / (1.0 + ps.ve_G * ps.ve_SA * ps.ve_kappa);
+}
+
+double MOCSolver::viscoelasticShift(const PipeState& ps, int j) {
+    // G·(Σ_k(ε_k,new − ε_k,old) − ΣA_k·F_P) written with known values: everything except
+    // the ΣA_k·κ·H_P part, which ve_scale absorbs.
+    const std::size_t K = ps.ve_J.size();
+    const std::size_t jj = static_cast<std::size_t>(j);
+    const double F_old = ps.ve_kappa * (ps.H[jj] - ps.ve_H0[jj]);
+    const double* eps = ps.ve_eps.data() + jj * K;
+    double s0 = 0.0;
+    for (std::size_t k = 0; k < K; ++k) {
+        s0 += ps.ve_Bf[k] * F_old + (ps.ve_decay[k] - 1.0) * eps[k];
+    }
+    return ps.ve_G * (s0 - ps.ve_SA * ps.ve_kappa * ps.ve_H0[jj]);
+}
+
+void MOCSolver::advanceViscoelasticState(PipeState& ps, const std::vector<double>& H_new) {
+    const std::size_t K = ps.ve_J.size();
+    const std::size_t N = static_cast<std::size_t>(ps.num_nodes);
+    for (std::size_t j = 0; j < N; ++j) {
+        const double F_old = ps.ve_kappa * (ps.H[j] - ps.ve_H0[j]);
+        const double F_new = ps.ve_kappa * (H_new[j] - ps.ve_H0[j]);
+        double* eps = ps.ve_eps.data() + j * K;
+        for (std::size_t k = 0; k < K; ++k) {
+            eps[k] = ps.ve_A[k] * F_new + ps.ve_Bf[k] * F_old + ps.ve_decay[k] * eps[k];
+        }
+    }
 }
 
 void MOCSolver::advanceVardyBrownState(PipeState& ps) {

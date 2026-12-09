@@ -8,6 +8,9 @@ versioning for package releases.
 
 ## [Unreleased]
 
+### Added
+- **Viscoelastic pipe wall for plastic pipes**: `PipeInput.creep_compliance` (J_k, 1/Pa) and `PipeInput.retardation_times` (tau_k, s), or `add_creep_element(J, tau)`, give a pipe a generalised Kelvin-Voigt creep function (Covas et al. 2005). The retarded hoop strain enters the continuity equation as (2a²/g)·∂ε_r/∂t; each element is integrated exactly for a head that changes linearly over the step, and the term is solved implicitly at every grid point and pipe end, so all node boundaries see it. Empty lists (the default) leave the wall elastic and results unchanged. `tests/test_viscoelastic_wall.py`: with a very short retardation time the pipe rings like an elastic pipe with 1/E_eff = 1/E + J (period within 0.12%); on the Covas HDPE rig the published creep coefficients lower the first peak, lengthen the period by about 11% and remove most of the late oscillation; PVC (Bergant et al. 2011) damps less than HDPE.
+
 ### Fixed
 - **`VardyBrownIIR` now damps high-frequency oscillations**: the model used a single low-pass filter (time constant `usf_tau`, scaled by `dt/usf_tau`), which gives only `1/(omega*usf_tau)` of the Vardy–Brown damping. A 10 ft pipe between a standpipe and a closed valve (quarter-wave mode near 26 Hz) therefore rang at about the quasi-steady rate for the whole run. The unsteady term is now the Vardy–Brown convolution itself, with the weighting function written as a sum of exponentials (within 0.4% of the exact kernel) and advanced recursively. On that case it damps at the rate boundary-layer theory gives for oscillating flow in a rigid pipe; `tests/test_short_pipe_ringing.py` checks the rate and that it does not depend on the time step.
 
