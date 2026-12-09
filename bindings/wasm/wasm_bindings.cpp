@@ -209,7 +209,9 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("flow_gpm", &PipeInput::flow_gpm)
         .property("wall_thickness", &PipeInput::wall_thickness)
         .property("youngs_modulus", &PipeInput::youngs_modulus)
-        .property("poissons_ratio", &PipeInput::poissons_ratio);
+        .property("poissons_ratio", &PipeInput::poissons_ratio)
+        .function("add_creep_element", &PipeInput::add_creep_element)
+        .function("clear_creep", &PipeInput::clear_creep);
 
     enum_<ControlType>("ControlType")
         .value("Threshold", ControlType::Threshold)

@@ -100,6 +100,10 @@ class PipeInput:
     poissons_ratio: float
     elevation_profile: list[tuple[float, float]]
     interior_dvcm_chainages_ft: list[float]
+    creep_compliance: list[float]
+    retardation_times: list[float]
+    def add_creep_element(self, compliance_per_pa: float, retardation_time_s: float) -> None: ...
+    def clear_creep(self) -> None: ...
 
     def __init__(self) -> None: ...
 

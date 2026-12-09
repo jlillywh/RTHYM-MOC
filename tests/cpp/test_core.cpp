@@ -3,6 +3,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <cmath>
+#include <stdexcept>
+
 #include "moc_solver.hpp"
 
 using namespace rthym;
@@ -116,4 +119,44 @@ TEST_CASE("get_grid_report previews Courant adjustment without time integration"
     CHECK(report.pipe_wave_speed_design_fps.at("P1") > 0.0);
     CHECK(report.pipe_wave_speed_adjusted_fps.at("P1") > 0.0);
     CHECK(report.distortion_limit_exceeded == false);
+}
+
+TEST_CASE("viscoelastic wall survives a time-step change mid-run") {
+    MOCSolver solver;
+    solver.add_node(make_pressure_boundary("R1", 150.0));
+    solver.add_node(make_pressure_boundary("R2", 100.0));
+    PipeInput pipe = make_pipe("P1", "R1", "R2", 1000.0, 200.0);
+    pipe.youngs_modulus = 400000.0;  // PVC
+    pipe.wall_thickness = 0.5;
+    pipe.add_creep_element(0.0848e-10, 0.05);
+    pipe.add_creep_element(0.1136e-10, 0.5);
+    solver.add_pipe(pipe);
+    solver.set_dt(0.01);
+    solver.initGrid();
+    for (int k = 0; k < 50; ++k) solver.stepMOC();
+    solver.set_node_head("R2", 140.0);  // a disturbance so the strain is not zero
+    for (int k = 0; k < 50; ++k) solver.stepMOC();
+    solver.set_dt(0.005);
+    for (int k = 0; k < 100; ++k) solver.stepMOC();
+    const StepSnapshot snapshot = solver.capture_step_snapshot();
+    for (const auto& node : snapshot.nodes) {
+        CHECK(std::isfinite(node.pressure_psi));
+    }
+    for (const auto& link : snapshot.links) {
+        CHECK(std::isfinite(link.flow_gpm));
+    }
+}
+
+TEST_CASE("creep lists of different lengths are refused") {
+    MOCSolver solver = make_two_tank_line();
+    solver.clear();
+    solver.add_node(make_pressure_boundary("R1", 500.0));
+    solver.add_node(make_pressure_boundary("R2", 100.0));
+    PipeInput pipe = make_pipe("P1", "R1", "R2", 1000.0, 200.0);
+    pipe.creep_compliance = {1e-10, 1e-10};
+    pipe.retardation_times = {0.5};
+    solver.add_pipe(pipe);
+    solver.set_dt(0.01);
+    solver.initGrid();
+    CHECK_THROWS_AS(solver.stepMOC(), std::invalid_argument);
 }

@@ -440,6 +440,11 @@ PYBIND11_MODULE(_rthym_moc, m) {
             Optional piecewise-linear survey as (chainage_ft, elevation_ft) from
             the upstream pipe end. Empty → linear between from_node and to_node
             elevations (default).
+        creep_compliance : list[float]
+            Viscoelastic wall (PVC, HDPE): Kelvin-Voigt creep coefficients J_k in 1/Pa.
+            Empty (default) = elastic wall. Same length as retardation_times.
+        retardation_times : list[float]
+            Kelvin-Voigt retardation times tau_k in seconds.
         interior_dvcm_chainages_ft : list[float]
             Sparse interior DVCM watchpoints (chainage ft from from_node). When
             non-empty and enable_interior_dvcm is on, cavity physics runs only at
@@ -458,7 +463,12 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("youngs_modulus", &PipeInput::youngs_modulus)
         .def_readwrite("poissons_ratio", &PipeInput::poissons_ratio)
         .def_readwrite("elevation_profile", &PipeInput::elevation_profile)
-        .def_readwrite("interior_dvcm_chainages_ft", &PipeInput::interior_dvcm_chainages_ft);
+        .def_readwrite("interior_dvcm_chainages_ft", &PipeInput::interior_dvcm_chainages_ft)
+        .def_readwrite("creep_compliance", &PipeInput::creep_compliance)
+        .def_readwrite("retardation_times", &PipeInput::retardation_times)
+        .def("add_creep_element", &PipeInput::add_creep_element,
+             py::arg("compliance_per_pa"), py::arg("retardation_time_s"))
+        .def("clear_creep", &PipeInput::clear_creep);
 
     // ── CavitationModel Enum ─────────────────────────────────────────────
     py::enum_<CavitationModel>(m, "CavitationModel")
