@@ -287,6 +287,15 @@ struct PipeState {
     std::vector<double> V;          // velocity (ft/s)    [num_nodes]
     std::vector<double> V_filtered; // IIR-filtered V for unsteady friction
     std::vector<double> V_prev;     // previous-step V for Vitkovsky dV/dt
+    // Vardy-Brown (1995) convolution: weighting function A*·exp(-B*·τ)/√τ written as a
+    // sum of exponentials (Trikha / Vítkovský et al. 2004), one recursive state per term
+    // and grid point. Built lazily on the first VardyBrownIIR step.
+    std::vector<double> vb_decay;   // exp(-(n_k + B*)·Δτ)          [terms]
+    std::vector<double> vb_weight;  // m_k·exp(-(n_k + B*)·Δτ/2)     [terms]
+    std::vector<double> vb_y;       // y_k at each grid point        [num_nodes * terms]
+    std::vector<double> vb_v_last;  // V at the last y_k update      [num_nodes]
+    std::vector<double> vb_sum;     // Σ_k y_k at each grid point    [num_nodes]
+    double vb_coeff = 0.0;          // B·Δt·16ν/D² : head term = vb_coeff · Σ_k y_k
     std::vector<double> z;          // ground elevation (ft) at each grid point [num_nodes]
     bool has_terrain_elevation = false; // survey table or sloping endpoint elevations
     std::vector<PipeSegmentState> segments; // cavity state per grid index [num_nodes]
@@ -536,6 +545,8 @@ private:
     GridReport buildGridReport() const;
     void populateGridScaling(SimResults& results) const;
     double unsteadyFrictionScale(const PipeState& ps, double B) const;
+    void buildVardyBrownKernel(PipeState& ps, double B) const;
+    static void advanceVardyBrownState(PipeState& ps);
     static double velocityGradientAt(const PipeState& ps, int grid_index, double dx);
     static double darcyFFromHazenWilliamsAtVelocity(
         const PipeState& ps,
