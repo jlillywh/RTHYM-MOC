@@ -1943,6 +1943,7 @@ results = solver.run(
 | **`BrunoneIIR`** (default) | Fixed $f$ from initial $Q$ | IIR residual $(V - \bar V)$; `usf_tau` sets filter time constant | General transients; backward-compatible default |
 | **`Steady`** | Fixed $f$ | None | Baseline without USF; equivalent to `k_bru = 0` for damping |
 | **`QuasiSteady`** | Variable $f(V)$ recomputed from Hazen–Williams at each characteristic foot | None | Long lines where local velocity changes friction but USF is omitted |
+| **`VardyBrownIIR`** | Variable $f(V)$ | Vardy–Brown (1995) convolution of past accelerations with $W(\tau)=A^*e^{-B^*\tau}/\sqrt{\tau}$, written as a sum of exponentials and advanced recursively (Vítkovský et al. 2004); `usf_tau` is not used | Physically based damping at every frequency, including short-pipe resonances |
 | **`Vitkovsky`** | Fixed $f$ | Bergant acceleration: temporal $(V - V^{n-1})$ minus convective $a\,\mathrm{sign}(V)\,|\partial V/\partial x|\,\Delta t$ | Stronger multi-period envelope decay on long pipelines |
 
 **Mode selection guidance.**
@@ -1959,7 +1960,7 @@ results = solver.run(
 
 Legacy knobs **`k_bru`** and **`usf_tau`** remain available: `k_bru` scales the
 USF coefficient for `BrunoneIIR` and `Vitkovsky`; `usf_tau` controls the IIR
-low-pass filter on velocity for **`BrunoneIIR` only**.  Setting `usf_tau = dt`
+low-pass filter on velocity for **`BrunoneIIR` only** (`VardyBrownIIR` ignores both).  Setting `usf_tau = dt`
 disables the IIR filter but does not select quasi-steady friction — use
 `TransientFrictionModel.QuasiSteady` for variable-$f$ without USF.
 

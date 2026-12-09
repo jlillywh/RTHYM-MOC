@@ -1222,9 +1222,16 @@ void MOCSolver::stepMOC() {
         const auto& pipe_input = pipe_inputs_[i];
         const double k_u = unsteadyFrictionScale(ps, B);
 
-        // ── IIR low-pass filter (BrunoneIIR / VardyBrownIIR) ──────────────
-        if (friction_model_ == TransientFrictionModel::BrunoneIIR ||
-            friction_model_ == TransientFrictionModel::VardyBrownIIR) {
+        // ── Vardy-Brown convolution state (sum-of-exponentials recursion) ──
+        if (friction_model_ == TransientFrictionModel::VardyBrownIIR) {
+            if (ps.vb_v_last.size() != static_cast<std::size_t>(N)) {
+                buildVardyBrownKernel(ps, B);
+            }
+            advanceVardyBrownState(ps);
+        }
+
+        // ── IIR low-pass filter (legacy BrunoneIIR) ───────────────────────
+        if (friction_model_ == TransientFrictionModel::BrunoneIIR) {
             const double alpha_clamped = std::min(1.0, alpha_filt);
             for (int j = 0; j < N; ++j) {
                 ps.V_filtered[j] += (ps.V[j] - ps.V_filtered[j]) * alpha_clamped;
@@ -3173,6 +3180,7 @@ double MOCSolver::unsteadyFrictionScale(const PipeState& ps, double B) const {
             return k_Bru_eff * B * (dt_ / 0.01);
         }
         case TransientFrictionModel::VardyBrownIIR:
+            return ps.vb_coeff;
         case TransientFrictionModel::VitkovskyCorrected:
             break;
     }
@@ -3194,11 +3202,71 @@ double MOCSolver::unsteadyFrictionScale(const PipeState& ps, double B) const {
     } else {
         k_Bru_eff = k_Bru_;
     }
-    if (friction_model_ == TransientFrictionModel::VardyBrownIIR) {
-        const double alpha = (usf_tau_ > 0.0) ? std::min(1.0, dt_ / usf_tau_) : 0.0;
-        return k_Bru_eff * B * alpha;
-    }
     return 0.5 * k_Bru_eff * B;
+}
+
+// Vardy & Brown (1995, 2003) unsteady friction as a true convolution of past
+// accelerations with the weighting function
+//     W(τ) = A*·exp(-B*·τ)/√τ,   A* = 1/(2√π),   τ = 4νt/D²,
+//     B*  = Re^κ / 12.86,   κ = log10(15.29 / Re^0.0567)   (turbulent)
+// so that  J_u = 16ν/(gD²) · ∫ W(t-u) ∂V/∂t du.
+// 1/√τ = (1/√π)∫ e^{u/2} exp(-e^u τ) du is discretised with the trapezoid rule on a
+// uniform grid in u (accurate to ~1e-3), giving W ≈ Σ m_k exp(-(n_k + B*)τ). Each term
+// is then advanced recursively (Trikha 1975; Vítkovský et al. 2004):
+//     y_k ← exp(-(n_k+B*)Δτ)·y_k + m_k·exp(-(n_k+B*)Δτ/2)·ΔV.
+// The earlier single-pole filter (time constant usf_tau, scaled by dt/usf_tau) gave
+// only 1/(ω·usf_tau) of this damping, so a 26 Hz oscillation in a short pipe was damped
+// about 80 times too little and rang for the whole run.
+void MOCSolver::buildVardyBrownKernel(PipeState& ps, double B) const {
+    const int N = ps.num_nodes;
+    double V0 = 0.0;
+    for (int j = 0; j < N; ++j) V0 += std::abs(ps.V[static_cast<std::size_t>(j)]);
+    V0 = (N > 0) ? V0 / N : 0.0;
+    const double Re = V0 * ps.D / NU_FT2_S;
+    double B_star;
+    if (Re >= 2000.0) {
+        const double kappa = std::log10(15.29 / std::pow(Re, 0.0567));
+        B_star = std::pow(Re, kappa) / 12.86;
+    } else {
+        B_star = 26.3744; // laminar: slowest decay rate of Zielke's (1968) kernel
+    }
+    const double d_tau = 4.0 * NU_FT2_S * dt_ / (ps.D * ps.D);
+    const double A_star = 0.5 / std::sqrt(M_PI_);
+    const double h = 1.0;
+    const double u_min = std::log(std::max(B_star, 1.0) * 1e-6);
+    const double u_max = std::log(40.0 / d_tau);
+    const int terms = std::max(1, static_cast<int>(std::ceil((u_max - u_min) / h)) + 1);
+
+    ps.vb_decay.assign(static_cast<std::size_t>(terms), 0.0);
+    ps.vb_weight.assign(static_cast<std::size_t>(terms), 0.0);
+    for (int k = 0; k < terms; ++k) {
+        const double u = u_min + h * k;
+        const double n_k = std::exp(u);
+        const double m_k = A_star * (h / std::sqrt(M_PI_)) * std::exp(0.5 * u);
+        const double rate = (n_k + B_star) * d_tau;
+        ps.vb_decay[static_cast<std::size_t>(k)] = std::exp(-rate);
+        ps.vb_weight[static_cast<std::size_t>(k)] = m_k * std::exp(-0.5 * rate);
+    }
+    ps.vb_y.assign(static_cast<std::size_t>(N) * static_cast<std::size_t>(terms), 0.0);
+    ps.vb_v_last.assign(ps.V.begin(), ps.V.end());
+    ps.vb_sum.assign(static_cast<std::size_t>(N), 0.0);
+    ps.vb_coeff = B * dt_ * 16.0 * NU_FT2_S / (ps.D * ps.D);
+}
+
+void MOCSolver::advanceVardyBrownState(PipeState& ps) {
+    const std::size_t N = static_cast<std::size_t>(ps.num_nodes);
+    const std::size_t terms = ps.vb_decay.size();
+    for (std::size_t j = 0; j < N; ++j) {
+        const double dV = ps.V[j] - ps.vb_v_last[j];
+        ps.vb_v_last[j] = ps.V[j];
+        double* y = ps.vb_y.data() + j * terms;
+        double sum = 0.0;
+        for (std::size_t k = 0; k < terms; ++k) {
+            y[k] = ps.vb_decay[k] * y[k] + ps.vb_weight[k] * dV;
+            sum += y[k];
+        }
+        ps.vb_sum[j] = sum;
+    }
 }
 
 double MOCSolver::velocityGradientAt(
@@ -3232,15 +3300,13 @@ double MOCSolver::unsteadyFrictionHeadTerm(
             return 0.0;
         case TransientFrictionModel::BrunoneIIR:
             return k_u * (V_foot - ps.V_filtered[static_cast<std::size_t>(grid_index)]);
-        case TransientFrictionModel::VardyBrownIIR: {
-            const double dv_lag = V_foot - ps.V_filtered[static_cast<std::size_t>(grid_index)];
-            // Passivity guard: unsteady wall shear opposes acceleration in the flow direction
-            // and never acts as negative resistance (V_foot * dH_u >= 0).
-            if (V_foot * dv_lag <= 0.0) {
+        case TransientFrictionModel::VardyBrownIIR:
+            // Convolution with a positive, completely monotone kernel is passive by
+            // construction, so no sign guard is needed.
+            if (ps.vb_sum.empty()) {
                 return 0.0;
             }
-            return k_u * dv_lag;
-        }
+            return k_u * ps.vb_sum[static_cast<std::size_t>(grid_index)];
         case TransientFrictionModel::Vitkovsky: {
             if (ps.V_prev.empty()) {
                 return 0.0;

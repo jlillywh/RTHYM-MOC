@@ -6,6 +6,11 @@ records release-level changes here.
 The format is based on Keep a Changelog, and this project uses semantic
 versioning for package releases.
 
+## [Unreleased]
+
+### Fixed
+- **`VardyBrownIIR` now damps high-frequency oscillations**: the model used a single low-pass filter (time constant `usf_tau`, scaled by `dt/usf_tau`), which gives only `1/(omega*usf_tau)` of the Vardy–Brown damping. A 10 ft pipe between a standpipe and a closed valve (quarter-wave mode near 26 Hz) therefore rang at about the quasi-steady rate for the whole run. The unsteady term is now the Vardy–Brown convolution itself, with the weighting function written as a sum of exponentials (within 0.4% of the exact kernel) and advanced recursively. On that case it damps at the rate boundary-layer theory gives for oscillating flow in a rigid pipe; `tests/test_short_pipe_ringing.py` checks the rate and that it does not depend on the time step.
+
 ## [0.4.2] - 2026-08-14
 
 ### Added
