@@ -890,10 +890,13 @@ void MOCSolver::initGrid() {
             // Special case: if one endpoint is a Valve or Pump, the stored
             // node head equals the upstream-face pressure (same as the
             // upstream junction head), NOT the downstream-face pressure.
-            // Initialise the stub flat at the NON-device endpoint head so
-            // that no spurious Joukowsky wave is generated at t = 0.
-            //   Downstream stub (device is FROM-node): flat at H_to.
-            //   Upstream   stub (device is TO-node  ): flat at H_from.
+            // Start from the NON-device endpoint head and add the pipe's own
+            // friction loss, so that no spurious wave is generated at t = 0.
+            // (Until 2026-12 these pipes started flat at the non-device head,
+            // which left a long pipe out of balance by its whole friction loss:
+            // 133 ft on a 2,433 ft main between two open valves in TSNet's Tnet3.)
+            //   Pipe leaving a device (FROM-node): H_start = H_to + Hf.
+            //   Pipe entering a device (TO-node):  H_end   = H_from - Hf.
             {
                 auto fit2 = node_idx_map_.find(p.from_node);
                 auto tit2 = node_idx_map_.find(p.to_node);
@@ -908,9 +911,9 @@ void MOCSolver::initGrid() {
                                        is_device(nodes_[tit2->second].input.type);
 
                 if (from_is_device && !to_fixed) {
-                    H_start = H_to;   // downstream stub → flat at downstream head
+                    H_start = H_to + Hf_pipe * sgn;
                 } else if (to_is_device && !from_fixed) {
-                    H_end = H_from;   // upstream stub   → flat at upstream head
+                    H_end = H_from - Hf_pipe * sgn;
                 }
             }
         }
