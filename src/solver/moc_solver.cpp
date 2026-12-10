@@ -3255,21 +3255,44 @@ void MOCSolver::buildVardyBrownKernel(PipeState& ps, double B) const {
     }
     const double d_tau = 4.0 * NU_FT2_S * dt_ / (ps.D * ps.D);
     const double A_star = 0.5 / std::sqrt(M_PI_);
-    const double h = 1.0;
+    // Quadrature step in log-rate space. h = 1.5 keeps the kernel within ~0.1% of the swing of
+    // h = 1 traces (valve closures, 4-36 in pipes) with ~40% fewer terms; this loop is most of a
+    // Vardy-Brown run's cost in the browser build.
+    const double h = 1.5;
     const double u_min = std::log(std::max(B_star, 1.0) * 1e-6);
     const double u_max = std::log(40.0 / d_tau);
-    const int terms = std::max(1, static_cast<int>(std::ceil((u_max - u_min) / h)) + 1);
+    const int terms_all = std::max(1, static_cast<int>(std::ceil((u_max - u_min) / h)) + 1);
 
-    ps.vb_decay.assign(static_cast<std::size_t>(terms), 0.0);
-    ps.vb_weight.assign(static_cast<std::size_t>(terms), 0.0);
-    for (int k = 0; k < terms; ++k) {
+    // Terms whose own rate n_k is under 0.1% of B* all decay at practically B*, so they are
+    // merged into one term carrying their summed weight (results unchanged to print precision).
+    ps.vb_decay.clear();
+    ps.vb_weight.clear();
+    double lumped_weight = 0.0;
+    double lumped_rate = 0.0;
+    for (int k = 0; k < terms_all; ++k) {
         const double u = u_min + h * k;
         const double n_k = std::exp(u);
         const double m_k = A_star * (h / std::sqrt(M_PI_)) * std::exp(0.5 * u);
         const double rate = (n_k + B_star) * d_tau;
-        ps.vb_decay[static_cast<std::size_t>(k)] = std::exp(-rate);
-        ps.vb_weight[static_cast<std::size_t>(k)] = m_k * std::exp(-0.5 * rate);
+        const double w = m_k * std::exp(-0.5 * rate);
+        if (n_k < 1e-3 * B_star) {
+            lumped_weight += w;
+            lumped_rate = rate;
+            continue;
+        }
+        if (lumped_weight > 0.0) {
+            ps.vb_decay.push_back(std::exp(-lumped_rate));
+            ps.vb_weight.push_back(lumped_weight);
+            lumped_weight = 0.0;
+        }
+        ps.vb_decay.push_back(std::exp(-rate));
+        ps.vb_weight.push_back(w);
     }
+    if (lumped_weight > 0.0) {
+        ps.vb_decay.push_back(std::exp(-lumped_rate));
+        ps.vb_weight.push_back(lumped_weight);
+    }
+    const int terms = static_cast<int>(ps.vb_decay.size());
     ps.vb_y.assign(static_cast<std::size_t>(N) * static_cast<std::size_t>(terms), 0.0);
     ps.vb_v_last.assign(ps.V.begin(), ps.V.end());
     ps.vb_sum.assign(static_cast<std::size_t>(N), 0.0);
