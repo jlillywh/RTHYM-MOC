@@ -1834,8 +1834,11 @@ void MOCSolver::stepMOC() {
                 ns.is_closing = closing;
 
                 // Effective loss coefficient (quadratic)
-                // K_eff = (1/pos)^2 - 1. When pos = 1, K = 0. When pos -> 0, K -> 1e12
-                double K = (pos > 1e-3) ? (1.0 / (pos * pos) - 1.0) : 1e12;
+                // K_eff = (1 + k_open)/pos^2 - 1. Fully open (pos = 1) the valve body keeps its open
+                // loss k_open, as EPANET does with the valve's minor loss; it used to be dropped
+                // (K = 0), so a check valve's steady flow differed from EPANET's. When pos -> 0, K -> 1e12.
+                const double k_open_cv = std::max(0.0, n.k_open);
+                double K = (pos > 1e-3) ? ((1.0 + k_open_cv) / (pos * pos) - 1.0) : 1e12;
                 const double diam_ft = n.diameter / 12.0;
                 const double A_v     = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
                 const double K_eq    = K / (2.0 * g * A_v * A_v);

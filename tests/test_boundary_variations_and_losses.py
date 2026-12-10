@@ -119,6 +119,20 @@ def _run_valve_loss_case(setting_pct, k_open=0.0):
     return solver.run(total_time=LOSS_TOTAL_TIME_S, dt=DT_S)
 
 
+def _run_open_loss_case(node_type, k_open):
+    solver = m.MOCSolver()
+    solver.add_node(_make_node("R1", "PressureBoundary", head=150.0))
+    kwargs = dict(diameter=12.0, head=148.0, k_open=k_open)
+    if node_type == "Valve":
+        kwargs["current_setting"] = 100.0
+    solver.add_node(_make_node("V1", node_type, **kwargs))
+    solver.add_node(_make_node("R2", "PressureBoundary", head=120.0))
+    solver.add_pipe(_make_pipe("P1", "R1", "V1", 1000.0, 800.0))
+    solver.add_pipe(_make_pipe("P2", "V1", "R2", 100.0, 800.0))
+    # 1,100 ft of 12 in main: the flow takes several seconds to settle after the loss changes it.
+    return solver.run(total_time=12.0, dt=DT_S)
+
+
 def _run_persisted_demand_case():
     solver = m.MOCSolver()
     solver.add_node(_make_node("R1", "PressureBoundary", head=150.0))
@@ -635,4 +649,26 @@ def test_fast_turbine_startup_creates_deeper_low_pressure_excursion_than_slow_st
     )
     assert slow_startup_discharge_gpm - slow_pre_discharge_gpm >= 800.0, (
         f"Expected the slow startup to increase downstream turbine discharge by at least 800 GPM, got pre {slow_pre_discharge_gpm:.2f} GPM and startup mean {slow_startup_discharge_gpm:.2f} GPM"
+    )
+
+
+def test_open_check_valve_keeps_its_open_loss_like_a_valve():
+    """A fully open check valve with k_open loses the same head as an open valve with that k_open.
+
+    It used to drop k_open (K = 0 when fully open), so steady flow through a check valve was
+    higher than EPANET's, which applies the valve's minor loss.
+    """
+    open_cv = _run_open_loss_case("CheckValve", 0.0)
+    lossy_cv = _run_open_loss_case("CheckValve", 20.0)
+    lossy_valve = _run_open_loss_case("Valve", 20.0)
+    time_s = np.asarray(open_cv["time"])
+    q_open_cv = _mean_over_window(time_s, open_cv["pipe_flow_gpm"]["P1"], 10.0, 12.0)
+    q_lossy_cv = _mean_over_window(time_s, lossy_cv["pipe_flow_gpm"]["P1"], 10.0, 12.0)
+    q_lossy_valve = _mean_over_window(time_s, lossy_valve["pipe_flow_gpm"]["P1"], 10.0, 12.0)
+
+    assert q_lossy_cv <= 0.98 * q_open_cv, (
+        f"Expected k_open=20 to reduce check valve flow, got {q_open_cv:.1f} vs {q_lossy_cv:.1f} GPM"
+    )
+    assert abs(q_lossy_cv - q_lossy_valve) <= 0.005 * q_lossy_valve, (
+        f"Open check valve ({q_lossy_cv:.1f} GPM) and open valve ({q_lossy_valve:.1f} GPM) with the same k_open should match"
     )
