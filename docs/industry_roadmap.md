@@ -175,13 +175,18 @@ gaps are closed.
 ### 9. Additional surge devices and specialty outputs
 
 - Priority: `P2`
-- Status: `Not started`
+- Status: `In progress`
 - Why it matters: industrial tools often distinguish themselves with dedicated
   device libraries and specialty calculations.
 - Deliverables:
   - evaluate relief valves / surge anticipation valves
   - evaluate pipe-force / thrust-related output summaries
   - evaluate device sizing assistants for common protection strategies
+- Progress (2026-12):
+  - `rthym_moc.forces`: `dead_end_thrust_series`, `bend_thrust_series`, `reducer_thrust_series`, `unbalanced_pipe_force_series`, `summarize_pipe_forces`, `format_force_table` (US lbf + SI kN)
+  - `rthym_moc.sizing`: `size_valve_closure_time`, `size_hydropneumatic_tank`, `size_air_valve`, `size_relief_valve`
+  - `examples/surge_forces_and_sizing.py` + `tests/test_forces_and_sizing.py`
+  - Remaining: surge anticipation valve (SAV) dedicated C++ boundary model
 
 ### 10. Packaging and delivery improvements for broader adoption
 
