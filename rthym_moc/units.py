@@ -120,6 +120,9 @@ def node_si(
     diameter_mm: float | None = None,
     air_release_head_m: float | None = None,
     air_release_diameter_mm: float | None = None,
+    air_polytropic_n: float | None = None,
+    air_anti_slam_diameter_mm: float | None = None,
+    air_float_switch_kpa: float | None = None,
     design_velocity_m_s: float | None = None,
     tank_area_m2: float | None = None,
     gas_volume_m3: float | None = None,
@@ -175,6 +178,12 @@ def node_si(
         node.air_release_head = length_m_to_ft(air_release_head_m)
     if air_release_diameter_mm is not None:
         node.air_release_diameter = diameter_mm_to_in(air_release_diameter_mm)
+    if air_polytropic_n is not None:
+        node.air_polytropic_n = float(air_polytropic_n)
+    if air_anti_slam_diameter_mm is not None:
+        node.air_anti_slam_diameter = diameter_mm_to_in(air_anti_slam_diameter_mm)
+    if air_float_switch_kpa is not None:
+        node.air_float_switch_psi = pressure_kpa_to_psi(air_float_switch_kpa)
     if design_velocity_m_s is not None:
         node.design_velocity = velocity_ms_to_fts(design_velocity_m_s)
     if tank_area_m2 is not None:

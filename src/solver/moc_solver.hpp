@@ -138,6 +138,9 @@ struct NodeInput {
     double  design_velocity     = 0.0;   // ft/s  (Turbine; computed from design_flow if 0)
     double  air_release_head    = 0.0;   // ft above elevation where AirValve vent is referenced (default = atmosphere)
     double  air_release_diameter = 0.25; // inches (AirValve small-orifice release port)
+    double  air_polytropic_n    = 1.0;   // AirValve pocket polytropic exponent (1.0=isothermal default, 1.2-1.4=polytropic/adiabatic)
+    double  air_anti_slam_diameter = 0.0;// inches (optional larger kinetic exhaust port below float-switch dp; <= 0 disables)
+    double  air_float_switch_psi = 1.0;  // psi gauge pocket pressure at which anti-slam float lifts to air_release_diameter
 
     // Open surge tank (Standpipe)
     double  tank_area           = 10.0;  // ft² cross-section of standpipe

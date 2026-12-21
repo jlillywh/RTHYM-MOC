@@ -101,6 +101,9 @@ class NodeInput:
     diameter: float
     air_release_head: float
     air_release_diameter: float
+    air_polytropic_n: float
+    air_anti_slam_diameter: float
+    air_float_switch_psi: float
     design_velocity: float
     tank_area: float
     overflow_elevation: float

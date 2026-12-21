@@ -164,13 +164,15 @@ gaps are closed.
 ### 8. More detailed air-valve and gas-handling physics
 
 - Priority: `P2`
-- Status: `Not started`
+- Status: `Done`
 - Why it matters: advanced vacuum and air-management studies need more than the
   current surrogate model.
 - Deliverables:
   - evaluate choked/compressible airflow support
   - evaluate float-mechanics behavior and richer air-mass thermodynamics
   - add validation cases if the model scope expands
+- Progress (2026-12):
+  - Choked & subsonic compressible airflow (`computeCompressibleAirFlow`, `pr_crit = 0.52828`) coupled with opt-in polytropic pocket thermodynamics (`air_polytropic_n >= 1.0`, `p / rho^n = const`, adiabatic/polytropic venting temperature `T_cand`) and dual-stage anti-slam float-closure mechanics (`air_anti_slam_diameter` bulk exhaust below `air_float_switch_psi`, throttling to `air_release_diameter` once float lifts), exposed in C++, Python, WASM, and `node_si` (`tests/test_air_valve_thermodynamics_and_float.py`)
 
 ### 9. Additional surge devices and specialty outputs
 
