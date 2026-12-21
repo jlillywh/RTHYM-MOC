@@ -94,6 +94,14 @@ emscripten::val convert_snapshot_to_val(const StepSnapshot& snapshot) {
 //   followed by num_nodes * 23 doubles, then num_links * 2 doubles.
 // Per-pipe grid from the last initGrid(): one object per pipe so the UI can warn
 // when the solver had to change a pipe's wave speed (too short for dt, or capped).
+emscripten::val string_vec_to_val(const std::vector<std::string>& items) {
+    emscripten::val out = emscripten::val::array();
+    for (const auto& s : items) {
+        out.call<void>("push", s);
+    }
+    return out;
+}
+
 emscripten::val get_pipe_grid_view(const MOCSolver& solver) {
     const GridReport rep = solver.current_grid_report();
     emscripten::val out = emscripten::val::array();
@@ -325,6 +333,17 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .function("get_interpolation_mode", &MOCSolver::get_interpolation_mode)
         .function("set_site_elevation", &MOCSolver::set_site_elevation)
         .function("get_atmospheric_head_ft", &MOCSolver::get_atmospheric_head_ft)
+        .function("get_standpipe_level", &MOCSolver::get_standpipe_level)
+        .function("get_standpipe_warnings", +[](const MOCSolver& solver) {
+            return string_vec_to_val(solver.get_standpipe_warnings());
+        })
+        .function("get_steady_head_warnings", +[](const MOCSolver& solver) {
+            return string_vec_to_val(solver.get_steady_head_warnings());
+        })
+        .class_function("atmospheric_head_ft_at_elevation", &MOCSolver::atmospheric_head_ft_at_elevation)
+        .class_function("vapor_pressure_psig_at_elevation", +[](double elev_ft, double temp_f) {
+            return MOCSolver::vapor_pressure_psig_at_elevation(elev_ft, temp_f);
+        })
         .function("get_step_results", +[](const MOCSolver& solver) {
             return convert_snapshot_to_val(solver.capture_step_snapshot());
         })

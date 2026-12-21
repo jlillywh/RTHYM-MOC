@@ -123,3 +123,31 @@ def test_f13_zero_flow_start_rebuilds_friction_and_vardy_brown_b_star() -> None:
     # Must have rebuilt away from zero-flow laminar B* = 26.3744 and placeholder f = 0.02
     assert b_star_final > 30.0, f"Expected turbulent Vardy-Brown B* > 30 after startup, got {b_star_final:.2f}"
     assert abs(f_final - 0.02) > 0.002, f"Expected Darcy f rebuilt from HW C=150 (not stuck at 0.02), got {f_final:.5f}"
+
+
+def test_f13_wasm_bindings_expose_f9_to_f13_api():
+    """WASM Embind bindings must expose all F9-F13 fields/methods expected by transientWorker.js."""
+    from pathlib import Path
+
+    wasm_cpp = (Path(__file__).resolve().parents[1] / "bindings" / "wasm" / "wasm_bindings.cpp").read_text(
+        encoding="utf-8"
+    )
+    required_symbols = [
+        '"ValveCurve"',
+        '"valve_curve"',
+        '"valve_curve_exponent"',
+        '"CheckValveType"',
+        '"check_valve_type"',
+        '"check_valve_thorley_coeff"',
+        '"check_valve_thorley_exp"',
+        '"overflow_elevation"',
+        '"set_site_elevation"',
+        '"get_atmospheric_head_ft"',
+        '"get_standpipe_level"',
+        '"get_standpipe_warnings"',
+        '"get_steady_head_warnings"',
+        '"atmospheric_head_ft_at_elevation"',
+        '"vapor_pressure_psig_at_elevation"',
+    ]
+    missing = [sym for sym in required_symbols if sym not in wasm_cpp]
+    assert not missing, f"Missing F9-F13 Embind bindings in wasm_bindings.cpp: {missing}"
