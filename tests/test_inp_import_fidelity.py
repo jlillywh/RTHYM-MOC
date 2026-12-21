@@ -15,14 +15,20 @@ from rthym_moc.epanet import (
     _attach_control_rules,
     _attach_import_schedules,
     _build_step_schedule,
+    _clocktime_to_sim_seconds,
     _control_token_to_pct,
+    _parse_at_time_or_clocktime,
+    _parse_clocktime_seconds,
+    _parse_epanet_time_seconds,
     _parse_link_controls,
     _parse_link_setting_controls,
     _parse_node_threshold_controls,
     _parse_patterns,
     _parse_rthym_pipe_elevation_profiles,
+    _parse_rules,
     _parse_simple_rules,
     _pattern_timestep_seconds,
+    _start_clocktime_seconds,
 )
 
 
@@ -133,11 +139,15 @@ def test_parse_link_controls_open_and_skip_invalid_rows():
             ["LINK", "P2", "SETTING", "10", "AT", "TIME", "1"],
             ["LINK", "P3", "STATUS", "HALF", "AT", "TIME", "1"],
             ["LINK", "P4", "STATUS", "CLOSED", "AT", "CLOCKTIME", "1"],
+            ["LINK", "P4B", "STATUS", "CLOSED", "AT", "PRESSURE", "1"],
             ["LINK", "P5", "STATUS", "CLOSED", "AT", "TIME", "x"],
             ["SHORT"],
         ]
     }
-    assert _parse_link_controls(sec) == [("P1", "OPEN", 3600.0)]
+    assert _parse_link_controls(sec) == [
+        ("P1", "OPEN", 3600.0),
+        ("P4", "CLOSED", 3600.0),
+    ]
 
 
 def test_build_step_schedule_empty_and_duplicate_times():
@@ -535,6 +545,7 @@ def test_parse_link_setting_controls_shorthand_and_numeric() -> None:
             ["LINK", "PU1", "0.5", "AT", "TIME", "0.02"],
             ["LINK", "V1", "SETTING", "40", "AT", "TIME", "0.03"],
             ["LINK", "V2", "SETTING", "40", "AT", "CLOCKTIME", "1"],
+            ["LINK", "V2B", "SETTING", "40", "AT", "PRESSURE", "1"],
             ["LINK", "V3", "BAD", "AT", "TIME", "0.01"],
             ["LINK", "V4", "50", "AT", "TIME", "bad"],
         ]
@@ -543,6 +554,7 @@ def test_parse_link_setting_controls_shorthand_and_numeric() -> None:
         ("PU1", "CLOSED", pytest.approx(0.01 * 3600.0)),
         ("PU1", "0.5", pytest.approx(0.02 * 3600.0)),
         ("V1", "40", pytest.approx(0.03 * 3600.0)),
+        ("V2", "40", pytest.approx(3600.0)),
     ]
 
 
@@ -582,7 +594,7 @@ def test_parse_simple_rules_supported_and_unsupported() -> None:
             ["AND", "NODE", "J1", "PRESSURE", "BELOW", "40"],
             ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
             ["RULE", "R_BAD_IF"],
-            ["IF", "SYSTEM", "CLOCKTIME", "ABOVE", "6"],
+            ["IF", "SYSTEM", "DEMAND", "ABOVE", "100"],
             ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
             ["RULE", "R_BAD_THEN"],
             ["IF", "NODE", "J1", "HEAD", "ABOVE", "100"],
@@ -775,3 +787,204 @@ HEADLOSS H-W
     assert abs(q_rule) < 0.05 * q_open, (
         f"Expected rule-closed valve stub flow < 5% of open ({q_open:.1f} GPM), got {q_rule:.1f} GPM"
     )
+
+
+def test_epanet_time_and_clocktime_parsers() -> None:
+    assert _parse_epanet_time_seconds("") is None
+    assert _parse_epanet_time_seconds("-1") is None
+    assert _parse_epanet_time_seconds("bad") is None
+    assert _parse_epanet_time_seconds("1:2:3:4") is None
+    assert _parse_epanet_time_seconds("1:xx") is None
+    assert _parse_epanet_time_seconds("1:60") is None
+    assert _parse_epanet_time_seconds("0.5") == pytest.approx(1800.0)
+    assert _parse_epanet_time_seconds("1:30") == pytest.approx(5400.0)
+    assert _parse_epanet_time_seconds("0:00:30") == pytest.approx(30.0)
+
+    assert _parse_clocktime_seconds("") is None
+    assert _parse_clocktime_seconds("6:00", "NOON") is None
+    assert _parse_clocktime_seconds("1:2:3:4") is None
+    assert _parse_clocktime_seconds("1:xx") is None
+    assert _parse_clocktime_seconds("bad") is None
+    assert _parse_clocktime_seconds("10:60") is None
+    assert _parse_clocktime_seconds("0:00", "AM") is None
+    assert _parse_clocktime_seconds("13:00", "PM") is None
+    assert _parse_clocktime_seconds("24:00") is None
+    assert _parse_clocktime_seconds("12:00", "AM") == pytest.approx(0.0)
+    assert _parse_clocktime_seconds("12:30", "PM") == pytest.approx(12.5 * 3600.0)
+    assert _parse_clocktime_seconds("6", "PM") == pytest.approx(18.0 * 3600.0)
+    assert _parse_clocktime_seconds("14:15:30") == pytest.approx(14 * 3600.0 + 930.0)
+
+    assert _start_clocktime_seconds({}) == 0.0
+    assert _start_clocktime_seconds(
+        {"TIMES": [["START", "CLOCKTIME", "bad"], ["START", "CLOCKTIME", "6:00", "AM"]]}
+    ) == pytest.approx(6.0 * 3600.0)
+    assert _clocktime_to_sim_seconds(2.0 * 3600.0, 23.0 * 3600.0) == pytest.approx(3.0 * 3600.0)
+
+    assert _parse_at_time_or_clocktime(["IF", "TIME", "1"], 0.0) is None
+    assert _parse_at_time_or_clocktime(["AT", "OTHER", "1"], 0.0) is None
+    assert _parse_at_time_or_clocktime(["AT", "CLOCKTIME", "bad"], 0.0) is None
+    assert _parse_at_time_or_clocktime(["AT", "TIME", "0:00:45"], 0.0) == pytest.approx(45.0)
+    assert _parse_at_time_or_clocktime(
+        ["AT", "CLOCKTIME", "6:00:30", "AM"], 6.0 * 3600.0
+    ) == pytest.approx(30.0)
+
+    assert _pattern_timestep_seconds({"TIMES": [["PATTERN", "TIMESTEP", "0:15"]]}) == pytest.approx(900.0)
+    assert _pattern_timestep_seconds({"TIMES": [["PATTERN", "TIMESTEP", "0"]]}) == pytest.approx(3600.0)
+
+
+def test_parse_rules_multiclause_else_priority_and_clocktime() -> None:
+    sec = {
+        "TIMES": [["START", "CLOCKTIME", "6:00", "AM"]],
+        "RULES": [
+            ["RULE", "R_EMPTY"],
+            ["RULE", "R_MULTI_THEN"],
+            ["IF", "TANK", "T1", "LEVEL", "BELOW", "10"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["AND", "VALVE", "V1", "SETTING", "IS", "80"],
+            ["PRIORITY", "2"],
+            ["RULE", "R_ELSE_SAME_OPEN"],
+            ["IF", "TANK", "T1", "LEVEL", "BELOW", "12"],
+            ["THEN", "PUMP", "PU2", "STATUS", "IS", "OPEN"],
+            ["ELSE", "PUMP", "PU2", "STATUS", "IS", "CLOSED"],
+            ["RULE", "R_ELSE_SAME_CLOSED"],
+            ["IF", "JUNCTION", "J1", "PRESSURE", "ABOVE", "70"],
+            ["THEN", "VALVE", "V2", "STATUS", "IS", "CLOSED"],
+            ["ELSE", "VALVE", "V2", "STATUS", "IS", "OPEN"],
+            ["AND", "VALVE", "V3", "STATUS", "IS", "OPEN"],
+            ["PRIORITY", "5"],
+            ["RULE", "R_SYS_TIME"],
+            ["IF", "SYSTEM", "TIME", "IS", "0:00:30"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "CLOSED"],
+            ["PRIORITY", "3"],
+            ["RULE", "R_SYS_CLOCK"],
+            ["IF", "SYSTEM", "CLOCKTIME", ">=", "6:01:00", "AM"],
+            ["THEN", "VALVE", "V1", "STATUS", "IS", "CLOSED"],
+            ["RULE", "R_UNSUP_NONZERO_ELSE"],
+            ["IF", "TANK", "T1", "LEVEL", "BELOW", "10"],
+            ["THEN", "PUMP", "PU1", "SETTING", "IS", "0.8"],
+            ["ELSE", "PUMP", "PU1", "SETTING", "IS", "0.5"],
+            ["RULE", "R_UNSUP_SYS_ELSE"],
+            ["IF", "SYSTEM", "TIME", "IS", "0:01:00"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "CLOSED"],
+            ["ELSE", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["RULE", "R_UNSUP_SYS_BELOW"],
+            ["IF", "SYSTEM", "TIME", "BELOW", "1:00"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["RULE", "R_UNSUP_SYS_BAD_T"],
+            ["IF", "SYSTEM", "CLOCKTIME", "IS", "bad", "AM"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["RULE", "R_UNSUP_BAD_PRIO"],
+            ["IF", "TANK", "T1", "LEVEL", "BELOW", "10"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["PRIORITY", "high"],
+            ["RULE", "R_UNSUP_BAD_ELSE_ACT"],
+            ["IF", "TANK", "T1", "LEVEL", "BELOW", "10"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["ELSE", "PIPE", "P1", "STATUS", "IS", "CLOSED"],
+            ["RULE", "R_UNSUP_OR"],
+            ["IF", "TANK", "T1", "LEVEL", "BELOW", "10"],
+            ["OR", "TANK", "T2", "LEVEL", "BELOW", "10"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["RULE", "R_UNSUP_OBJ"],
+            ["IF", "RESERVOIR", "R1", "HEAD", "ABOVE", "100"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+        ],
+    }
+    thresh, timed, unsupported = _parse_rules(sec)
+    assert unsupported == 9
+    assert timed == [
+        ("PU1", "CLOSED", pytest.approx(30.0), 3.0),
+        ("V1", "CLOSED", pytest.approx(60.0), 0.0),
+    ]
+    assert thresh == [
+        ("R_MULTI_THEN_0", "PU1", "OPEN", "T1", "LEVEL", "BELOW", 10.0, 2.0),
+        ("R_MULTI_THEN_1", "V1", "80", "T1", "LEVEL", "BELOW", 10.0, 2.0),
+        ("R_ELSE_SAME_OPEN", "PU2", "OPEN", "T1", "LEVEL", "BELOW", 12.0, 0.0),
+        ("R_ELSE_SAME_CLOSED", "V2", "OPEN", "J1", "PRESSURE", "BELOW", 70.0, 5.0),
+        ("R_ELSE_SAME_CLOSED_else_1", "V3", "OPEN", "J1", "PRESSURE", "BELOW", 70.0, 5.0),
+    ]
+
+
+def test_load_inp_clocktime_controls_and_rule_priority_e2e(tmp_path: Path) -> None:
+    """AT CLOCKTIME controls and PRIORITY-ranked SYSTEM/node rules execute in run()."""
+    inp_path = tmp_path / "clocktime_priority.inp"
+    inp_path.write_text(
+        """[TIMES]
+Start ClockTime 6:00 AM
+
+[JUNCTIONS]
+J1   0   0
+J2   0   0
+
+[RESERVOIRS]
+R1   160
+R2   100
+
+[PIPES]
+P1   R1   J1   400   12   130   0   OPEN
+P2   J2   R2   400   12   130   0   OPEN
+
+[VALVES]
+V1   J1   J2   12   TCV   0
+
+[CONTROLS]
+LINK V1 STATUS CLOSED AT CLOCKTIME 6:00:00.2 AM
+
+[RULES]
+RULE LOW_PRIO_KEEP_OPEN
+IF SYSTEM CLOCKTIME IS 6:00:00.2 AM
+THEN VALVE V1 STATUS IS OPEN
+PRIORITY 0
+
+RULE HIGH_PRIO_CLOSE
+IF SYSTEM CLOCKTIME IS 6:00:00.2 AM
+THEN VALVE V1 STATUS IS CLOSED
+PRIORITY 5
+
+RULE LOW_PRIO_PRESS
+IF JUNCTION J1 PRESSURE ABOVE 999
+THEN VALVE V1 STATUS IS OPEN
+PRIORITY 1
+
+RULE HIGH_PRIO_PRESS
+IF JUNCTION J1 PRESSURE ABOVE 40
+THEN VALVE V1 STATUS IS CLOSED
+PRIORITY 4
+
+[OPTIONS]
+UNITS GPM
+HEADLOSS H-W
+""",
+        encoding="utf-8",
+    )
+    valve_scheds: list[tuple[str, list]] = []
+    added_rules: list[m.ControlRuleInput] = []
+    orig_add = m.MOCSolver.add_control_rule
+    orig_vs = m.MOCSolver.set_valve_schedule
+
+    def cap_vs(self, nid, sched):
+        valve_scheds.append((nid, list(sched)))
+        return orig_vs(self, nid, sched)
+
+    def cap_rule(self, cr):
+        added_rules.append(cr)
+        return orig_add(self, cr)
+
+    with (
+        mock.patch.object(m.MOCSolver, "set_valve_schedule", cap_vs),
+        mock.patch.object(m.MOCSolver, "add_control_rule", cap_rule),
+    ):
+        solver = m.load_inp(
+            str(inp_path),
+            use_wntr=False,
+            initial_flows={"P1": 500.0, "P2": 500.0, "V1": 500.0},
+            initial_heads={"J1": 155.0, "J2": 105.0},
+        )
+
+    assert valve_scheds == [("_VALVE_V1", [(0.0, 100.0), (pytest.approx(0.2), 0.0)])]
+    assert len(added_rules) == 1
+    assert added_rules[0].id == "HIGH_PRIO_PRESS"
+    assert added_rules[0].threshold == pytest.approx(40.0)
+
+    res = solver.run(total_time=0.6, dt=0.01)
+    assert res["valve_setting"]["_VALVE_V1"][-1] == pytest.approx(0.0)
