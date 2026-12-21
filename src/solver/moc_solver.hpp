@@ -82,6 +82,15 @@ enum class ValveCurve {
     Custom    = 5, // Piecewise-linear interpolation on valve_tau_curve [(stroke_pct, tau), ...]
 };
 
+enum class CheckValveType {
+    Ideal       = 0, // Ideal zero-reverse-flow check valve (backward-compatible default)
+    Swing       = 1, // Heavy free-swinging disc (Thorley/Provoost high-slam curve)
+    TiltingDisc = 2, // Tilting-disc check valve (moderate slam)
+    DualPlate   = 3, // Spring-loaded wafer / dual-plate check valve (low slam)
+    Nozzle      = 4, // Axial spring-loaded nozzle check valve (very low / non-slam)
+    Custom      = 5, // Custom Thorley curve [(dvdt_fps2, vr_fps), ...] or power-law coeff/exp
+};
+
 // ── User-facing input structs ────────────────────────────────────────────────
 
 struct NodeInput {
@@ -138,6 +147,10 @@ struct NodeInput {
     double  loss_coeff_in       = 0.7;   // C_in  orifice discharge coeff for inflow (water entering)
     double  loss_coeff_out      = 0.7;   // C_out orifice discharge coeff for outflow (water leaving)
     bool    flipped             = false; // check valve direction flipped
+    CheckValveType check_valve_type = CheckValveType::Ideal; // F10: dynamic reverse-flow & Thorley slam model
+    double  check_valve_thorley_coeff = 0.0; // Custom power-law C in V_R(ft/s) = C * |dV/dt(ft/s^2)|^p
+    double  check_valve_thorley_exp   = 0.5; // Custom power-law exponent p (default 0.5)
+    std::vector<std::pair<double, double>> check_valve_thorley_curve; // Custom (|dV/dt| ft/s^2, V_R ft/s) table
     std::string upstream_pipe;           // Optional explicit upstream pipe id for orientation-free inline devices (F5)
 };
 
@@ -381,6 +394,13 @@ struct NodeState {
         double valve_position = 1.0;     // 1.0 = fully open, 0.0 = fully closed
         double valve_velocity = 0.0;     // rate of closure/opening (1/s)
         bool is_closing = false;         // true if closure is in progress
+        bool cv_closed = false;          // F10: dynamic check-valve seated state
+        bool cv_slam_next_step = false;  // F10: seat on next step after hitting exact V_R
+        double cv_prev_v_fps = 0.0;      // F10: signed forward pipe velocity (ft/s) from previous step
+        double cv_decel_fps2 = 0.0;      // F10: tracked forward deceleration |dV/dt| (ft/s^2)
+        double cv_vr_target_fps = 0.0;   // F10: Thorley reverse closure velocity target (ft/s)
+        double cv_last_closure_vr_fps = 0.0;
+        double cv_last_closure_decel_fps2 = 0.0;
     // True volume-tracking DVCM state (F3)
     bool cavity_active = false;
     double cavity_volume_ft3 = 0.0;
@@ -535,6 +555,9 @@ public:
 
     // Evaluate dimensionless effective discharge opening tau in [0, 1] from stroke % (F9).
     static double evaluate_valve_tau(const NodeInput& n, double setting_pct);
+
+    // Evaluate Thorley reverse closure velocity V_R (ft/s) from liquid deceleration |dV/dt| (ft/s^2) (F10).
+    static double evaluate_check_valve_vr(const NodeInput& n, double decel_fps2);
 
 private:
     // User inputs (persistent across run() calls)

@@ -46,6 +46,7 @@ from ._rthym_moc import (
     PSI_TO_FT,
     PSI_TO_FT_EXACT,
     CavitationModel,
+    CheckValveType,
     ControlRuleInput,
     ControlType,
     FrictionFormula,
@@ -53,6 +54,7 @@ from ._rthym_moc import (
     PipeInput,
     TransientFrictionModel,
     ValveCurve,
+    evaluate_check_valve_vr,
     evaluate_valve_tau,
 )
 from ._rthym_moc import (
@@ -240,6 +242,7 @@ __all__ = [
     "PSI_TO_FT_EXACT",
     "PSI_TO_KPA",
     "CavitationModel",
+    "CheckValveType",
     "ControlRuleInput",
     "ControlType",
     "FrictionFormula",
@@ -252,6 +255,7 @@ __all__ = [
     "ValveCurve",
     "__version__",
     "area_ft2_to_m2",
+    "evaluate_check_valve_vr",
     "evaluate_valve_tau",
     "area_m2_to_ft2",
     "attach_air_valve_at_chainage",

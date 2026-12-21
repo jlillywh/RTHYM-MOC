@@ -64,6 +64,15 @@ class ValveCurve:
     Custom: ValveCurve
 
 
+class CheckValveType:
+    Ideal: CheckValveType
+    Swing: CheckValveType
+    TiltingDisc: CheckValveType
+    DualPlate: CheckValveType
+    Nozzle: CheckValveType
+    Custom: CheckValveType
+
+
 class NodeInput:
     id: str
     type: str
@@ -100,6 +109,10 @@ class NodeInput:
     closure_time: float
     closure_damping: float
     flipped: bool
+    check_valve_type: CheckValveType
+    check_valve_thorley_coeff: float
+    check_valve_thorley_exp: float
+    check_valve_thorley_curve: list[tuple[float, float]]
     upstream_pipe: str
     inertia_wr2: float
     speed_rpm: float
@@ -241,6 +254,7 @@ class MOCSolver:
 
 
 def evaluate_valve_tau(node: NodeInput, setting_pct: float) -> float: ...
+def evaluate_check_valve_vr(node: NodeInput, decel_fps2: float) -> float: ...
 
 
 G_FT_S2: float

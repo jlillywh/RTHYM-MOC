@@ -1143,6 +1143,60 @@ double MOCSolver::evaluate_valve_tau(const NodeInput& n, double setting_pct) {
     return s;
 }
 
+double MOCSolver::evaluate_check_valve_vr(const NodeInput& n, double decel_fps2) {
+    if (decel_fps2 <= 0.0) return 0.0;
+    constexpr double kMToFt = 1.0 / 0.3048;
+    const double decel_mps2 = decel_fps2 / kMToFt;
+
+    switch (n.check_valve_type) {
+        case CheckValveType::Ideal:
+            return 0.0;
+        case CheckValveType::Nozzle:
+            // Axial spring-loaded nozzle check valve (Thorley / Provoost): ~0.08 m/s at 10 m/s^2.
+            return (0.025 * std::sqrt(decel_mps2)) * kMToFt;
+        case CheckValveType::DualPlate:
+            // Spring-loaded dual-plate / wafer check valve: ~0.25 m/s at 10 m/s^2.
+            return (0.080 * std::sqrt(decel_mps2)) * kMToFt;
+        case CheckValveType::TiltingDisc:
+            // Tilting-disc check valve: ~0.44 m/s at 10 m/s^2.
+            return (0.140 * std::sqrt(decel_mps2)) * kMToFt;
+        case CheckValveType::Swing:
+            // Classic heavy free-swinging check valve (Provoost 1983 / Thorley 1989): ~1.00 m/s at 10 m/s^2.
+            return (0.316 * std::sqrt(decel_mps2)) * kMToFt;
+        case CheckValveType::Custom: {
+            if (!n.check_valve_thorley_curve.empty()) {
+                std::vector<std::pair<double, double>> pts = n.check_valve_thorley_curve;
+                std::sort(pts.begin(), pts.end(),
+                          [](const auto& a, const auto& b) { return a.first < b.first; });
+                if (decel_fps2 <= pts.front().first) {
+                    if (pts.front().first > 1e-12) {
+                        return std::max(0.0, pts.front().second * (decel_fps2 / pts.front().first));
+                    }
+                    return std::max(0.0, pts.front().second);
+                }
+                if (decel_fps2 >= pts.back().first) {
+                    return std::max(0.0, pts.back().second);
+                }
+                for (std::size_t i = 0; i + 1 < pts.size(); ++i) {
+                    const double x0 = pts[i].first;
+                    const double x1 = pts[i + 1].first;
+                    if (decel_fps2 >= x0 && decel_fps2 <= x1) {
+                        const double span = x1 - x0;
+                        const double w = (span > 1e-12) ? ((decel_fps2 - x0) / span) : 0.0;
+                        return std::max(0.0, pts[i].second + w * (pts[i + 1].second - pts[i].second));
+                    }
+                }
+            }
+            if (n.check_valve_thorley_coeff > 0.0) {
+                const double p = (n.check_valve_thorley_exp > 0.0) ? n.check_valve_thorley_exp : 0.5;
+                return n.check_valve_thorley_coeff * std::pow(decel_fps2, p);
+            }
+            return (0.316 * std::sqrt(decel_mps2)) * kMToFt;
+        }
+    }
+    return 0.0;
+}
+
 void MOCSolver::resolveDevicePorts() {
     auto is_inline_device = [](NodeType t) {
         return t == NodeType::CheckValve || t == NodeType::PRV ||
@@ -1235,6 +1289,18 @@ void MOCSolver::resolveDevicePorts() {
                 }
             }
             assign_default_pipe_diameter();
+            if (n.type == NodeType::CheckValve && ns.up_port.pipe_idx >= 0) {
+                const auto& ps_up = pipes_[ns.up_port.pipe_idx];
+                const double v_in = ns.up_port.is_pipe_end ? ps_up.V.back() : -ps_up.V.front();
+                const double sign = n.flipped ? -1.0 : 1.0;
+                ns.cv_prev_v_fps = sign * v_in;
+                ns.cv_closed = false;
+                ns.cv_slam_next_step = false;
+                ns.cv_decel_fps2 = 0.0;
+                ns.cv_vr_target_fps = 0.0;
+                ns.cv_last_closure_vr_fps = 0.0;
+                ns.cv_last_closure_decel_fps2 = 0.0;
+            }
         } else if (total == 1 && (n.type == NodeType::Valve || n.type == NodeType::Turbine)) {
             if (!n.upstream_pipe.empty() &&
                 pipe_inputs_[ports[0].pipe_idx].id != n.upstream_pipe) {
@@ -2199,99 +2265,222 @@ void MOCSolver::stepMOC() {
 
         // ── Check valve ────────────────────────────────────────────────────
         // Ideal one-way inline device: forward flow only, zero loss when open.
-        // Reverse-flow tendency closes the device and enforces Q = 0 while
-        // allowing a head discontinuity across the valve.
+        // Reverse-flow tendency closes the device; dynamic Thorley models (F10)
+        // permit reverse flow up to V_R(|dV/dt|) before seating and generating slam surge.
         case NodeType::CheckValve: {
-            // Orientation-free closure dynamics (F5)
+            // Orientation-free closure dynamics (F5 + F10)
             if (ns.has_resolved_ports && ns.dn_port.pipe_idx >= 0) {
                 const DevicePort pUp = ns.up_port;
                 const DevicePort pDn = ns.dn_port;
-                const int bIn  = pUp.pipe_idx;
-                const int bOut = pDn.pipe_idx;
                 const double C_up = port_C(pUp);
                 const double C_dn = port_C(pDn);
                 const double B_up = port_Bc(pUp);
                 const double B_dn = port_Bc(pDn);
                 const double B_eq = B_up + B_dn;
-
-                // Compute flow tendency (positive = forward, negative = reverse)
-                double C_eq = n.flipped ? (C_dn - C_up)
-                                        : (C_up - C_dn);
-                double Q_tendency = (B_eq > 1e-12) ? (C_eq / B_eq) : 0.0;
-
-                // Closure dynamics integration (simple first-order, can extend to 2nd order)
-                double closure_time = std::max(1e-6, n.closure_time);
-                double pos = ns.valve_position;
-                double vel = ns.valve_velocity;
-                bool closing = ns.is_closing;
-
-                // Detect closure/opening trigger
-                if (Q_tendency < -1e-8) {
-                    closing = true;
-                } else if (Q_tendency > 1e-8) {
-                    closing = false;
-                }
-
-                // Integrate position (exact exponential update)
-                if (closing) {
-                    pos = pos * std::exp(-dt_ / closure_time);
-                    vel = (pos - ns.valve_position) / dt_;
-                } else {
-                    pos = 1.0 - (1.0 - pos) * std::exp(-dt_ / closure_time);
-                    vel = (pos - ns.valve_position) / dt_;
-                }
-                pos = std::clamp(pos, 0.0, 1.0);
-
-                ns.valve_position = pos;
-                ns.valve_velocity = vel;
-                ns.is_closing = closing;
-
-                // Effective loss coefficient (quadratic)
-                double K = (pos > 1e-3) ? (1.0 / (pos * pos) - 1.0) : 1e12;
                 const double diam_ft = n.diameter / 12.0;
                 const double A_v     = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
-                const double K_eq    = K / (2.0 * g * A_v * A_v);
+                const double C_eq_phys = C_up - C_dn;
 
-                double C_eq_phys = C_up - C_dn;
-                double Q = quadratic_Q(K_eq, B_eq, C_eq_phys);
+                if (n.check_valve_type == CheckValveType::Ideal) {
+                    // Backward-compatible ideal instant-blocking check valve
+                    double C_eq = n.flipped ? (C_dn - C_up) : (C_up - C_dn);
+                    double Q_tendency = (B_eq > 1e-12) ? (C_eq / B_eq) : 0.0;
 
-                // Enforce one-way check valve blocking
-                if (n.flipped) {
-                    Q = std::min(0.0, Q);
-                } else {
-                    Q = std::max(0.0, Q);
-                }
+                    double closure_time = std::max(1e-6, n.closure_time);
+                    double pos = ns.valve_position;
+                    double vel = ns.valve_velocity;
+                    bool closing = ns.is_closing;
 
-                double H_up = C_up - B_up * Q;
-                double H_dn = C_dn + B_dn * Q;
-
-                if (cavitation_model_ == CavitationModel::DVCM) {
-                    auto clamp_cv = [&](double q_val) { return n.flipped ? std::min(0.0, q_val) : std::max(0.0, q_val); };
-                    apply_device_dvcm(
-                        C_up, C_dn, B_up, B_dn, H_up, H_dn,
-                        [&](double h_dn_f) { return clamp_cv(quadratic_Q(K_eq, B_up, C_up - h_dn_f)); },
-                        [&](double h_up_f) { return clamp_cv(quadratic_Q(K_eq, B_dn, h_up_f - C_dn)); },
-                        [&]() { return 0.0; }
-                    );
-                } else {
-                    if (H_dn < H_vap) {
-                        H_dn = H_vap;
-                        Q    = quadratic_Q(K_eq, B_up, C_up - H_vap);
-                        if (n.flipped) Q = std::min(0.0, Q);
-                        else           Q = std::max(0.0, Q);
-                        H_up = C_up - B_up * Q;
+                    if (Q_tendency < -1e-8) {
+                        closing = true;
+                    } else if (Q_tendency > 1e-8) {
+                        closing = false;
                     }
-                    if (H_up < H_vap) {
-                        H_up = H_vap;
-                        Q    = quadratic_Q(K_eq, B_dn, H_vap - C_dn);
-                        if (n.flipped) Q = std::min(0.0, Q);
-                        else           Q = std::max(0.0, Q);
-                        H_dn = C_dn + B_dn * Q;
-                    }
-                }
 
-                set_port(pUp, H_up);
-                set_port(pDn, H_dn);
+                    if (closing) {
+                        pos = pos * std::exp(-dt_ / closure_time);
+                        vel = (pos - ns.valve_position) / dt_;
+                    } else {
+                        pos = 1.0 - (1.0 - pos) * std::exp(-dt_ / closure_time);
+                        vel = (pos - ns.valve_position) / dt_;
+                    }
+                    pos = std::clamp(pos, 0.0, 1.0);
+
+                    ns.valve_position = pos;
+                    ns.valve_velocity = vel;
+                    ns.is_closing = closing;
+
+                    double K = (pos > 1e-3) ? (1.0 / (pos * pos) - 1.0) : 1e12;
+                    const double K_eq = K / (2.0 * g * A_v * A_v);
+
+                    double Q = quadratic_Q(K_eq, B_eq, C_eq_phys);
+                    if (n.flipped) Q = std::min(0.0, Q);
+                    else           Q = std::max(0.0, Q);
+
+                    double H_up = C_up - B_up * Q;
+                    double H_dn = C_dn + B_dn * Q;
+
+                    if (cavitation_model_ == CavitationModel::DVCM) {
+                        auto clamp_cv = [&](double q_val) { return n.flipped ? std::min(0.0, q_val) : std::max(0.0, q_val); };
+                        apply_device_dvcm(
+                            C_up, C_dn, B_up, B_dn, H_up, H_dn,
+                            [&](double h_dn_f) { return clamp_cv(quadratic_Q(K_eq, B_up, C_up - h_dn_f)); },
+                            [&](double h_up_f) { return clamp_cv(quadratic_Q(K_eq, B_dn, h_up_f - C_dn)); },
+                            [&]() { return 0.0; }
+                        );
+                    } else {
+                        if (H_dn < H_vap) {
+                            H_dn = H_vap;
+                            Q    = quadratic_Q(K_eq, B_up, C_up - H_vap);
+                            if (n.flipped) Q = std::min(0.0, Q);
+                            else           Q = std::max(0.0, Q);
+                            H_up = C_up - B_up * Q;
+                        }
+                        if (H_up < H_vap) {
+                            H_up = H_vap;
+                            Q    = quadratic_Q(K_eq, B_dn, H_vap - C_dn);
+                            if (n.flipped) Q = std::min(0.0, Q);
+                            else           Q = std::max(0.0, Q);
+                            H_dn = C_dn + B_dn * Q;
+                        }
+                    }
+
+                    set_port(pUp, H_up);
+                    set_port(pDn, H_dn);
+                } else {
+                    // Dynamic Thorley check-valve model (F10):
+                    // Allows reverse flow through the swinging disc up to V_R(|dV/dt|),
+                    // then seats abruptly, generating the physical slam surge a*V_R/g.
+                    const double sign = n.flipped ? -1.0 : 1.0;
+                    const double A_ref = std::max(pipes_[pUp.pipe_idx].area, 1e-9);
+                    const double K_open_eq = (n.k_open > 0.0)
+                        ? (n.k_open / (2.0 * g * A_v * A_v))
+                        : 0.0;
+                    const double prev_pos = ns.valve_position;
+
+                    double Q = 0.0;
+                    bool closed_now = ns.cv_closed;
+
+                    if (ns.cv_slam_next_step) {
+                        ns.cv_slam_next_step = false;
+                        ns.cv_closed = true;
+                        closed_now = true;
+                        ns.valve_position = 0.0;
+                        ns.is_closing = false;
+                        Q = 0.0;
+                    } else if (ns.cv_closed) {
+                        const double Q_open = quadratic_Q(K_open_eq, B_eq, C_eq_phys);
+                        if (sign * Q_open > 1e-8) {
+                            // Forward driving head reopens the disc
+                            ns.cv_closed = false;
+                            closed_now = false;
+                            ns.cv_decel_fps2 = 0.0;
+                            ns.cv_vr_target_fps = 0.0;
+                            ns.valve_position = 1.0;
+                            ns.is_closing = false;
+                            Q = Q_open;
+                        } else {
+                            closed_now = true;
+                            ns.valve_position = 0.0;
+                            ns.is_closing = false;
+                            Q = 0.0;
+                        }
+                    } else {
+                        const double Q_unclamped = quadratic_Q(K_open_eq, B_eq, C_eq_phys);
+                        const double V_curr = (sign * Q_unclamped) / A_ref;
+                        const double decel_inst = (ns.cv_prev_v_fps - V_curr) / dt_;
+
+                        if (V_curr > 0.0) {
+                            if (decel_inst > 0.0) {
+                                ns.cv_decel_fps2 = (ns.cv_decel_fps2 > 0.0)
+                                    ? (0.5 * ns.cv_decel_fps2 + 0.5 * decel_inst)
+                                    : decel_inst;
+                            }
+                            ns.valve_position = 1.0;
+                            ns.is_closing = (decel_inst > 0.0);
+                            Q = Q_unclamped;
+                        } else {
+                            if (ns.cv_vr_target_fps <= 0.0) {
+                                const double decel_eff = (ns.cv_decel_fps2 > 1e-6)
+                                    ? ns.cv_decel_fps2
+                                    : std::max(decel_inst, 0.0);
+                                ns.cv_vr_target_fps = evaluate_check_valve_vr(n, decel_eff);
+                                ns.cv_last_closure_decel_fps2 = decel_eff;
+                            }
+                            const double vr_target = ns.cv_vr_target_fps;
+                            const double v_rev = -V_curr;
+
+                            if (vr_target <= 1e-9) {
+                                ns.cv_closed = true;
+                                closed_now = true;
+                                ns.valve_position = 0.0;
+                                ns.is_closing = false;
+                                Q = 0.0;
+                            } else if (v_rev >= vr_target) {
+                                if (-ns.cv_prev_v_fps < vr_target * 0.99) {
+                                    // Reach exact target reverse velocity V_R on this step,
+                                    // then snap shut on the next step for exact a*V_R/g slam.
+                                    Q = -sign * vr_target * A_ref;
+                                    ns.cv_last_closure_vr_fps = vr_target;
+                                    ns.cv_slam_next_step = true;
+                                    ns.valve_position = 0.05;
+                                    ns.is_closing = true;
+                                } else {
+                                    ns.cv_closed = true;
+                                    closed_now = true;
+                                    ns.cv_last_closure_vr_fps = std::max(ns.cv_last_closure_vr_fps, -ns.cv_prev_v_fps);
+                                    ns.valve_position = 0.0;
+                                    ns.is_closing = false;
+                                    Q = 0.0;
+                                }
+                            } else {
+                                Q = Q_unclamped;
+                                ns.valve_position = std::clamp(1.0 - (v_rev / vr_target), 0.0, 1.0);
+                                ns.is_closing = true;
+                            }
+                        }
+                    }
+
+                    ns.valve_velocity = (ns.valve_position - prev_pos) / dt_;
+
+                    double H_up = C_up - B_up * Q;
+                    double H_dn = C_dn + B_dn * Q;
+
+                    if (cavitation_model_ == CavitationModel::DVCM) {
+                        if (closed_now) {
+                            apply_device_dvcm(
+                                C_up, C_dn, B_up, B_dn, H_up, H_dn,
+                                [&](double) { return 0.0; },
+                                [&](double) { return 0.0; },
+                                [&]() { return 0.0; }
+                            );
+                        } else {
+                            apply_device_dvcm(
+                                C_up, C_dn, B_up, B_dn, H_up, H_dn,
+                                [&](double h_dn_f) { return quadratic_Q(K_open_eq, B_up, C_up - h_dn_f); },
+                                [&](double h_up_f) { return quadratic_Q(K_open_eq, B_dn, h_up_f - C_dn); },
+                                [&]() { return 0.0; }
+                            );
+                        }
+                    } else {
+                        if (H_dn < H_vap) {
+                            H_dn = H_vap;
+                            Q = closed_now ? 0.0 : quadratic_Q(K_open_eq, B_up, C_up - H_vap);
+                            H_up = C_up - B_up * Q;
+                        }
+                        if (H_up < H_vap) {
+                            H_up = H_vap;
+                            Q = closed_now ? 0.0 : quadratic_Q(K_open_eq, B_dn, H_vap - C_dn);
+                            H_dn = C_dn + B_dn * Q;
+                        }
+                    }
+
+                    const double Q_eff = (B_up > 1e-12) ? ((C_up - H_up) / B_up) : Q;
+                    ns.cv_prev_v_fps = (sign * Q_eff) / A_ref;
+
+                    set_port(pUp, H_up);
+                    set_port(pDn, H_dn);
+                }
             } else {
                 throw std::runtime_error("Unresolved CheckValve topology on node '" + n.id + "'.");
             }

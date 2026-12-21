@@ -342,6 +342,15 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .value("Custom",    ValveCurve::Custom)
         .export_values();
 
+    py::enum_<CheckValveType>(m, "CheckValveType")
+        .value("Ideal",       CheckValveType::Ideal)
+        .value("Swing",       CheckValveType::Swing)
+        .value("TiltingDisc", CheckValveType::TiltingDisc)
+        .value("DualPlate",   CheckValveType::DualPlate)
+        .value("Nozzle",      CheckValveType::Nozzle)
+        .value("Custom",      CheckValveType::Custom)
+        .export_values();
+
     // ── NodeInput ──────────────────────────────────────────────────────────
     py::class_<NodeInput>(m, "NodeInput",
         R"pbdoc(
@@ -457,6 +466,10 @@ PYBIND11_MODULE(_rthym_moc, m) {
         // CheckValve closure dynamics & orientation-free device topology (F5)
         .def_readwrite("closure_time",     &NodeInput::closure_time)
         .def_readwrite("flipped",          &NodeInput::flipped)
+        .def_readwrite("check_valve_type", &NodeInput::check_valve_type)
+        .def_readwrite("check_valve_thorley_coeff", &NodeInput::check_valve_thorley_coeff)
+        .def_readwrite("check_valve_thorley_exp",   &NodeInput::check_valve_thorley_exp)
+        .def_readwrite("check_valve_thorley_curve", &NodeInput::check_valve_thorley_curve)
         .def_readwrite("upstream_pipe",    &NodeInput::upstream_pipe);
 
     py::enum_<FrictionFormula>(m, "FrictionFormula")
@@ -939,6 +952,10 @@ PYBIND11_MODULE(_rthym_moc, m) {
     m.def("evaluate_valve_tau", &MOCSolver::evaluate_valve_tau,
           py::arg("node"), py::arg("setting_pct"),
           "Evaluate dimensionless effective discharge opening tau in [0, 1] from stroke %.");
+
+    m.def("evaluate_check_valve_vr", &MOCSolver::evaluate_check_valve_vr,
+          py::arg("node"), py::arg("decel_fps2"),
+          "Evaluate Thorley reverse closure velocity V_R (ft/s) from liquid deceleration |dV/dt| (ft/s^2).");
 
     // ── Module-level convenience constants ────────────────────────────────
     m.attr("G_FT_S2")          = G_FT_S2;

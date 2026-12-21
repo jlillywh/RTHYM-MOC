@@ -170,6 +170,14 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .value("PowerLaw", ValveCurve::PowerLaw)
         .value("Custom", ValveCurve::Custom);
 
+    enum_<CheckValveType>("CheckValveType")
+        .value("Ideal", CheckValveType::Ideal)
+        .value("Swing", CheckValveType::Swing)
+        .value("TiltingDisc", CheckValveType::TiltingDisc)
+        .value("DualPlate", CheckValveType::DualPlate)
+        .value("Nozzle", CheckValveType::Nozzle)
+        .value("Custom", CheckValveType::Custom);
+
     class_<NodeInput>("NodeInput")
         .constructor<>()
         .property("id", &NodeInput::id)
@@ -211,6 +219,9 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("loss_coeff_out",   &NodeInput::loss_coeff_out)
         .property("closure_time",     &NodeInput::closure_time)
         .property("flipped",          &NodeInput::flipped)
+        .property("check_valve_type", &NodeInput::check_valve_type)
+        .property("check_valve_thorley_coeff", &NodeInput::check_valve_thorley_coeff)
+        .property("check_valve_thorley_exp", &NodeInput::check_valve_thorley_exp)
         .property("upstream_pipe",    &NodeInput::upstream_pipe)
         .property("inertia_wr2",      &NodeInput::inertia_wr2)
         .property("speed_rpm",        &NodeInput::speed_rpm)
