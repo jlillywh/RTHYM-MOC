@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+import rthym_moc as m
 
 from transient_friction_verification_utils import (
     load_transient_friction_literature_reference,
@@ -30,7 +31,10 @@ def test_wave_reflection_steady_friction_matches_wylie_streeter_decay() -> None:
     tol = case["tolerances"]
     archived = case["archived"]
 
-    metrics = run_wave_reflection_case(usf_tau=float(case["run"]["usf_tau_s"]))
+    metrics = run_wave_reflection_case(
+        friction_model=m.TransientFrictionModel.Steady,
+        usf_tau=float(case["run"]["usf_tau_s"]),
+    )
 
     assert len(metrics.peak_heads_ft) >= int(tol["min_peaks"]), (
         f"Expected at least {tol['min_peaks']} positive peaks, got {len(metrics.peak_heads_ft)}"

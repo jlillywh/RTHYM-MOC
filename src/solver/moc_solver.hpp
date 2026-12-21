@@ -527,7 +527,7 @@ private:
     //   = 0  :  steady friction only (no USF damping)
     //   > 0  :  user-supplied static value (typical calibrated range: 0.02–0.15)
     double k_Bru_   = -1.0;
-    TransientFrictionModel friction_model_ = TransientFrictionModel::BrunoneIIR;
+    TransientFrictionModel friction_model_ = TransientFrictionModel::VardyBrownIIR;
     bool interpolation_mode_ = false;
 
     // Operational control rules

@@ -3270,13 +3270,15 @@ double MOCSolver::steadyFrictionResistance(
 }
 
 double MOCSolver::unsteadyFrictionScale(const PipeState& ps, double B) const {
+    if (k_Bru_ == 0.0) {
+        return 0.0;
+    }
     switch (friction_model_) {
         case TransientFrictionModel::Steady:
         case TransientFrictionModel::QuasiSteady:
             return 0.0;
-        case TransientFrictionModel::Vitkovsky:
         case TransientFrictionModel::BrunoneIIR: {
-            // Legacy formulation preserved for archived C++/Python benchmark baselines
+            // Deprecated legacy formulation (not for design); kept only for backward compatibility.
             double k_Bru_eff;
             if (k_Bru_ < 0.0) {
                 const int    mid    = ps.num_nodes / 2;
@@ -3289,7 +3291,8 @@ double MOCSolver::unsteadyFrictionScale(const PipeState& ps, double B) const {
             return k_Bru_eff * B * (dt_ / 0.01);
         }
         case TransientFrictionModel::VardyBrownIIR:
-            return ps.vb_coeff;
+            return (k_Bru_ == 0.0) ? 0.0 : ps.vb_coeff;
+        case TransientFrictionModel::Vitkovsky:
         case TransientFrictionModel::VitkovskyCorrected:
             break;
     }
@@ -3514,18 +3517,7 @@ double MOCSolver::unsteadyFrictionHeadTerm(
                 return 0.0;
             }
             return k_u * ps.vb_sum[static_cast<std::size_t>(grid_index)];
-        case TransientFrictionModel::Vitkovsky: {
-            if (ps.V_prev.empty()) {
-                return 0.0;
-            }
-            const double V_sign = (V_foot >= 0.0) ? 1.0 : -1.0;
-            const double temporal =
-                V_foot - ps.V_prev[static_cast<std::size_t>(grid_index)];
-            const double dV_dx = velocityGradientAt(ps, grid_index, dx);
-            const double convective = V_sign * std::abs(dV_dx);
-            const double vit_residual = temporal - ps.a_wave * convective * dt_;
-            return k_u * vit_residual;
-        }
+        case TransientFrictionModel::Vitkovsky:
         case TransientFrictionModel::VitkovskyCorrected: {
             if (ps.V_prev.empty()) {
                 return 0.0;
