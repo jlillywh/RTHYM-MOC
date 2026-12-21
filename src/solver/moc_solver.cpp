@@ -1486,8 +1486,10 @@ void MOCSolver::stepMOC() {
                     Vj,
                     seg,
                     cavity_capacity_ft3);
-            } else if (cavitation_model_ == CavitationModel::LegacyClamp) {
-                // F4: apply local vapor floor at EVERY interior grid point regardless of slope.
+            } else if (cavitation_model_ == CavitationModel::LegacyClamp
+                       || cavitation_model_ == CavitationModel::DVCM) {
+                // F4: apply local vapor floor at EVERY interior grid point regardless of slope
+                // (also active when DVCM is selected without enable_interior_dvcm).
                 const double H_vap_j = pipeGridVaporHeadFt(ps, j);
                 if (Hj < H_vap_j) {
                     Hj = H_vap_j;
@@ -2909,7 +2911,7 @@ void MOCSolver::stepMOC() {
             const double hj = ps.H[j];
             if (!std::isfinite(hj) || !std::isfinite(ps.V[j])) {
                 throw std::runtime_error(
-                    "Non-physical state: non-finite head or velocity on pipe '" +
+                    "Numerical instability (non-physical state): non-finite head or velocity on pipe '" +
                     pipe_inputs_[i].id + "' at grid index " + std::to_string(j) +
                     " (t=" + std::to_string(t_step) + " s)."
                 );
@@ -3393,8 +3395,9 @@ void MOCSolver::buildVardyBrownKernel(PipeState& ps, double B) const {
         ps.vb_weight.push_back(lumped_weight);
     }
     const int terms = static_cast<int>(ps.vb_decay.size());
-    ps.vb_y.assign(static_cast<std::size_t>(N) * static_cast<std::size_t>(terms), 0.0);
+    ps.vb_y.assign(static_cast<std::size_t>(terms) * static_cast<std::size_t>(N), 0.0);
     ps.vb_v_last.assign(ps.V.begin(), ps.V.end());
+    ps.vb_dv.assign(static_cast<std::size_t>(N), 0.0);
     ps.vb_sum.assign(static_cast<std::size_t>(N), 0.0);
     ps.vb_coeff = B * dt_ * 16.0 * NU_FT2_S / (ps.D * ps.D);
 }
@@ -3477,16 +3480,26 @@ void MOCSolver::advanceViscoelasticState(PipeState& ps, const std::vector<double
 void MOCSolver::advanceVardyBrownState(PipeState& ps) {
     const std::size_t N = static_cast<std::size_t>(ps.num_nodes);
     const std::size_t terms = ps.vb_decay.size();
+    const double* V = ps.V.data();
+    double* v_last = ps.vb_v_last.data();
+    double* dv = ps.vb_dv.data();
+    double* sum = ps.vb_sum.data();
     for (std::size_t j = 0; j < N; ++j) {
-        const double dV = ps.V[j] - ps.vb_v_last[j];
-        ps.vb_v_last[j] = ps.V[j];
-        double* y = ps.vb_y.data() + j * terms;
-        double sum = 0.0;
-        for (std::size_t k = 0; k < terms; ++k) {
-            y[k] = ps.vb_decay[k] * y[k] + ps.vb_weight[k] * dV;
-            sum += y[k];
+        const double vj = V[j];
+        dv[j] = vj - v_last[j];
+        v_last[j] = vj;
+        sum[j] = 0.0;
+    }
+    double* y_base = ps.vb_y.data();
+    for (std::size_t k = 0; k < terms; ++k) {
+        const double dk = ps.vb_decay[k];
+        const double wk = ps.vb_weight[k];
+        double* yk = y_base + k * N;
+        for (std::size_t j = 0; j < N; ++j) {
+            const double val = dk * yk[j] + wk * dv[j];
+            yk[j] = val;
+            sum[j] += val;
         }
-        ps.vb_sum[j] = sum;
     }
 }
 

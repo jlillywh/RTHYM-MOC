@@ -331,8 +331,9 @@ struct PipeState {
     // and grid point. Built lazily on the first VardyBrownIIR step.
     std::vector<double> vb_decay;   // exp(-(n_k + B*)·Δτ)          [terms]
     std::vector<double> vb_weight;  // m_k·exp(-(n_k + B*)·Δτ/2)     [terms]
-    std::vector<double> vb_y;       // y_k at each grid point        [num_nodes * terms]
+    std::vector<double> vb_y;       // y_k at each grid point (SoA)  [terms * num_nodes]
     std::vector<double> vb_v_last;  // V at the last y_k update      [num_nodes]
+    std::vector<double> vb_dv;      // scratch ΔV = V - vb_v_last    [num_nodes]
     std::vector<double> vb_sum;     // Σ_k y_k at each grid point    [num_nodes]
     double vb_coeff = 0.0;          // B·Δt·16ν/D² : head term = vb_coeff · Σ_k y_k
     // Viscoelastic wall (retarded hoop strain, Kelvin-Voigt elements). Built lazily on the
