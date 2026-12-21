@@ -706,9 +706,24 @@ PYBIND11_MODULE(_rthym_moc, m) {
             "Return the warning message from the last run() or get_grid_report(), or empty if none.")
         .def("get_standpipe_warnings", &MOCSolver::get_standpipe_warnings,
             "Return any standpipe drain/overflow warnings recorded during the last run().")
+        .def("get_steady_head_warnings", &MOCSolver::get_steady_head_warnings,
+            "Return any steady-state head-consistency warnings (> 0.5 ft residual) from initGrid().")
         .def("get_standpipe_level", &MOCSolver::get_standpipe_level,
             py::arg("id"),
             "Return the current free-surface elevation (ft HGL) of a Standpipe node.")
+        .def("set_site_elevation", &MOCSolver::set_site_elevation,
+            py::arg("elev_ft"),
+            "Set site elevation (ft above sea level) to compute barometric atmospheric head (F13).")
+        .def("get_site_elevation", &MOCSolver::get_site_elevation,
+            "Return configured site elevation in feet.")
+        .def("get_atmospheric_head_ft", &MOCSolver::get_atmospheric_head_ft,
+            "Return barometric atmospheric pressure head (ft of water) at configured site elevation.")
+        .def("get_pipe_friction_factor", &MOCSolver::get_pipe_friction_factor,
+            py::arg("pipe_id"),
+            "Return the active Darcy-Weisbach friction factor f for a pipe.")
+        .def("get_pipe_vb_b_star", &MOCSolver::get_pipe_vb_b_star,
+            py::arg("pipe_id"),
+            "Return the active Vardy-Brown kernel decay parameter B* for a pipe.")
         .def("get_grid_report",
             [](MOCSolver& self, double dt) {
                 return grid_report_to_dict(self.get_grid_report(dt));
@@ -962,6 +977,14 @@ PYBIND11_MODULE(_rthym_moc, m) {
     m.def("evaluate_check_valve_vr", &MOCSolver::evaluate_check_valve_vr,
           py::arg("node"), py::arg("decel_fps2"),
           "Evaluate Thorley reverse closure velocity V_R (ft/s) from liquid deceleration |dV/dt| (ft/s^2).");
+
+    m.def("atmospheric_head_ft_at_elevation", &MOCSolver::atmospheric_head_ft_at_elevation,
+          py::arg("elev_ft"),
+          "Return barometric atmospheric head (ft of water) at site elevation elev_ft.");
+
+    m.def("vapor_pressure_psig_at_elevation", &MOCSolver::vapor_pressure_psig_at_elevation,
+          py::arg("elev_ft"), py::arg("temp_f") = 68.0,
+          "Return water vapor gauge pressure (psig) at site elevation elev_ft and water temperature temp_f.");
 
     // ── Module-level convenience constants ────────────────────────────────
     m.attr("G_FT_S2")          = G_FT_S2;

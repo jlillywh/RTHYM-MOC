@@ -362,6 +362,8 @@ struct PipeState {
     std::vector<double> vb_dv;      // scratch ΔV = V - vb_v_last    [num_nodes]
     std::vector<double> vb_sum;     // Σ_k y_k at each grid point    [num_nodes]
     double vb_coeff = 0.0;          // B·Δt·16ν/D² : head term = vb_coeff · Σ_k y_k
+    bool   vb_started_laminar = false; // F13: rebuild f & B* once turbulent flow develops
+    double vb_b_star = 0.0;            // F13: active Vardy-Brown decay parameter B*
     // Viscoelastic wall (retarded hoop strain, Kelvin-Voigt elements). Built lazily on the
     // first step from the steady heads (the strain reference H0).
     bool   ve_on = false;
@@ -548,7 +550,17 @@ public:
     }
     const std::string& get_grid_distortion_warning() const { return grid_distortion_warning_; }
     const std::vector<std::string>& get_standpipe_warnings() const { return standpipe_warnings_; }
+    const std::vector<std::string>& get_steady_head_warnings() const { return steady_head_warnings_; }
     double get_standpipe_level(const std::string& id) const;
+    void   set_site_elevation(double elev_ft);
+    double get_site_elevation() const { return site_elevation_ft_; }
+    double get_atmospheric_head_ft() const { return atmospheric_head_ft_; }
+    double get_pipe_friction_factor(const std::string& pipe_id) const;
+    double get_pipe_vb_b_star(const std::string& pipe_id) const;
+
+    // Standard atmosphere helpers (F13)
+    static double atmospheric_head_ft_at_elevation(double elev_ft);
+    static double vapor_pressure_psig_at_elevation(double elev_ft, double temp_f = 68.0);
 
     // Build the MOC grid for ``dt`` and return Courant-adjusted wave speeds without
     // integrating the transient. Applies the configured distortion warn/error policy.
@@ -606,6 +618,9 @@ private:
     WaveSpeedDistortionAction wave_speed_distortion_action_ = WaveSpeedDistortionAction::Warn;
     std::string grid_distortion_warning_;
     std::vector<std::string> standpipe_warnings_;
+    std::vector<std::string> steady_head_warnings_;
+    double site_elevation_ft_ = 0.0;
+    double atmospheric_head_ft_ = 33.9;
     double usf_tau_ = 0.5;               // s  boundary-layer relaxation time constant
     // Brunone (1991) dimensionless USF coefficient.
     //   < 0  (default -1): compute dynamically each timestep via Vardy-Brown (1996)

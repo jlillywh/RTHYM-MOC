@@ -263,7 +263,6 @@ void MOCSolver::set_wave_speed_distortion_action(WaveSpeedDistortionAction actio
 
 void MOCSolver::enforceWaveSpeedDistortionPolicy() {
     grid_distortion_warning_.clear();
-    standpipe_warnings_.clear();
     if (max_wave_speed_distortion_ < 0.0) {
         return;
     }
@@ -351,12 +350,48 @@ GridReport MOCSolver::get_grid_report(double dt) {
     dt_ = dt;
     grid_distortion_warning_.clear();
     standpipe_warnings_.clear();
+    steady_head_warnings_.clear();
     initGrid();
     GridReport report = buildGridReport();
     enforceWaveSpeedDistortionPolicy();
     report.distortion_warning = grid_distortion_warning_;
     report.distortion_limit_exceeded = !grid_distortion_warning_.empty();
     return report;
+}
+
+double MOCSolver::atmospheric_head_ft_at_elevation(double elev_ft) {
+    // US Standard Atmosphere barometric formula: sea level = 33.90 ft, 5,000 ft = 28.21 ft.
+    const double term = std::clamp(1.0 - 6.8756e-6 * elev_ft, 0.1, 1.5);
+    return 33.90 * std::pow(term, 5.2559);
+}
+
+double MOCSolver::vapor_pressure_psig_at_elevation(double elev_ft, double temp_f) {
+    const double temp_c = (temp_f - 32.0) * (5.0 / 9.0);
+    const double p_vap_mmhg = std::pow(10.0, 8.07131 - 1730.63 / (233.426 + temp_c));
+    const double p_vap_psia = p_vap_mmhg * 0.0193368;
+    const double p_atm_psia = atmospheric_head_ft_at_elevation(elev_ft) / PSI_TO_FT_EXACT;
+    return p_vap_psia - p_atm_psia;
+}
+
+void MOCSolver::set_site_elevation(double elev_ft) {
+    site_elevation_ft_ = elev_ft;
+    atmospheric_head_ft_ = atmospheric_head_ft_at_elevation(elev_ft);
+}
+
+double MOCSolver::get_pipe_friction_factor(const std::string& pipe_id) const {
+    auto it = pipe_idx_map_.find(pipe_id);
+    if (it == pipe_idx_map_.end()) {
+        throw std::invalid_argument("Unknown pipe id '" + pipe_id + "'");
+    }
+    return pipes_[it->second].f;
+}
+
+double MOCSolver::get_pipe_vb_b_star(const std::string& pipe_id) const {
+    auto it = pipe_idx_map_.find(pipe_id);
+    if (it == pipe_idx_map_.end()) {
+        throw std::invalid_argument("Unknown pipe id '" + pipe_id + "'");
+    }
+    return pipes_[it->second].vb_b_star;
 }
 
 double MOCSolver::get_standpipe_level(const std::string& id) const {
@@ -670,7 +705,7 @@ void MOCSolver::initGrid() {
             //   C = H_g_abs * V_g^n
             // At steady state there is no orifice flow, so H_P = H_tank:
             //   H_g_abs = (H_P_0 - elevation) + H_atm
-            constexpr double H_ATM_FT = 33.9;  // ft  (1 atm = 14.696 psi)
+            const double H_ATM_FT = atmospheric_head_ft_;
             ns.gas_volume_ft3 = ns.input.gas_volume;
             const double H_g_abs0 = (ns.input.head - ns.input.elevation) + H_ATM_FT;
             ns.gas_constant = H_g_abs0 *
@@ -681,7 +716,7 @@ void MOCSolver::initGrid() {
             // point when head is at or above the vent reference head. A
             // pre-existing pocket is active at t=0 only if the initial state
             // is already sub-atmospheric relative to the vent seat.
-            constexpr double H_ATM_FT = 33.9;
+            const double H_ATM_FT = atmospheric_head_ft_;
             const double H_ref = ns.input.elevation + ns.input.air_release_head;
             if (ns.input.head < H_ref - 1e-6 && ns.input.gas_volume > 1e-6) {
                 ns.gas_volume_ft3 = ns.input.gas_volume;
@@ -956,6 +991,18 @@ void MOCSolver::initGrid() {
                     H_start = H_to + Hf_pipe * sgn;
                 } else if (to_is_device && !from_fixed) {
                     H_end = H_from - Hf_pipe * sgn;
+                } else if (!from_is_device && !to_is_device && std::abs(vel_init) > 1e-6) {
+                    // F13: Warn when supplied steady endpoint heads disagree with computed friction loss by > 0.5 ft.
+                    const double residual_ft = std::abs((H_start - H_end) - Hf_pipe * sgn);
+                    if (residual_ft > 0.5) {
+                        std::ostringstream oss;
+                        oss << "Pipe '" << p.id << "' initial heads ("
+                            << H_start << " -> " << H_end
+                            << " ft) differ from computed steady friction loss ("
+                            << (Hf_pipe * sgn) << " ft) by " << residual_ft
+                            << " ft (> 0.5 ft); initial flow may drift.";
+                        steady_head_warnings_.push_back(oss.str());
+                    }
                 }
             }
         }
@@ -1569,6 +1616,17 @@ void MOCSolver::stepMOC() {
         if (friction_model_ == TransientFrictionModel::VardyBrownIIR) {
             if (ps.vb_v_last.size() != static_cast<std::size_t>(N)) {
                 buildVardyBrownKernel(ps, B_el);
+            } else if (ps.vb_started_laminar) {
+                // F13: Pipe started from rest/laminar; once turbulent flow develops,
+                // rebuild Darcy f and Vardy-Brown B* from live flow instead of keeping laminar 26.4.
+                double v_mean = 0.0;
+                for (int j = 0; j < N; ++j) v_mean += std::abs(ps.V[static_cast<std::size_t>(j)]);
+                v_mean = (N > 0) ? (v_mean / N) : 0.0;
+                const double re_now = v_mean * ps.D / NU_FT2_S;
+                if (re_now >= 4000.0) {
+                    ps.f = computeDarcyFrictionFactor(pipe_input, ps.D, ps.area, v_mean, ps.f);
+                    buildVardyBrownKernel(ps, B_el);
+                }
             }
             advanceVardyBrownState(ps);
         }
@@ -2001,7 +2059,7 @@ void MOCSolver::stepMOC() {
         //   Quadratic in Q_net:  sum_AB·K·Q² + Q − C_eq = 0
         //     where  C_eq = sum_AB_C − sum_AB·H_tank
         case NodeType::HydropneumaticTank: {
-            constexpr double H_ATM_FT = 33.9;  // ft  (1 atm = 14.696 psi)
+            const double H_ATM_FT = atmospheric_head_ft_;
 
             // Orifice area — uses NodeInput::diameter (inches)
             const double d_ft  = n.diameter / 12.0;
@@ -2114,7 +2172,7 @@ void MOCSolver::stepMOC() {
         // M = H_abs * V, which is sufficient to capture finite inflow/outflow
         // and delayed repressurisation from a trapped pocket.
         case NodeType::AirValve: {
-            constexpr double H_ATM_FT = 33.9;
+            const double H_ATM_FT = atmospheric_head_ft_;
             const double H_ref = n.elevation + n.air_release_head;
             const double H_ref_abs = std::max(1e-6, H_ATM_FT + n.air_release_head);
             const double p_atm_abs = RHO_WATER_G * H_ref_abs;
@@ -3148,7 +3206,7 @@ void MOCSolver::stepMOC() {
                     const double c_curve = ns.has_custom_pump_curve
                         ? (ns.pump_curve_b / (GPM_TO_CFS * GPM_TO_CFS))
                         : (H_D / (3.0 * std::max(Q_D_cfs * Q_D_cfs, 1e-12)));
-                    const double H_suction = n.elevation;
+                    const double H_suction = std::max(n.elevation, getInitialHead(ns) - H_D);
                     double Q_sum = 0.0;
                     for (int pi : out_pipes) {
                         const double B_out = bndry[pi].B / pipes_[pi].area;
@@ -3833,6 +3891,8 @@ void MOCSolver::buildVardyBrownKernel(PipeState& ps, double B) const {
     ps.vb_dv.assign(static_cast<std::size_t>(N), 0.0);
     ps.vb_sum.assign(static_cast<std::size_t>(N), 0.0);
     ps.vb_coeff = B * dt_ * 16.0 * NU_FT2_S / (ps.D * ps.D);
+    ps.vb_started_laminar = (Re < 2000.0);
+    ps.vb_b_star = B_star;
 }
 
 // ── Viscoelastic pipe wall (Covas et al. 2005; Bergant et al. 2008) ───────────
@@ -4248,6 +4308,7 @@ SimResults MOCSolver::run(double total_time_s, double dt,
     enable_interior_dvcm_ = enable_interior_dvcm;
     grid_distortion_warning_.clear();
     standpipe_warnings_.clear();
+    steady_head_warnings_.clear();
 
     initGrid();
 

@@ -323,6 +323,8 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .function("get_max_segments_per_pipe", &MOCSolver::get_max_segments_per_pipe)
         .function("set_interpolation_mode", &MOCSolver::set_interpolation_mode)
         .function("get_interpolation_mode", &MOCSolver::get_interpolation_mode)
+        .function("set_site_elevation", &MOCSolver::set_site_elevation)
+        .function("get_atmospheric_head_ft", &MOCSolver::get_atmospheric_head_ft)
         .function("get_step_results", +[](const MOCSolver& solver) {
             return convert_snapshot_to_val(solver.capture_step_snapshot());
         })

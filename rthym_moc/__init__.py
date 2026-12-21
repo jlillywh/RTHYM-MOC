@@ -54,8 +54,10 @@ from ._rthym_moc import (
     PipeInput,
     TransientFrictionModel,
     ValveCurve,
+    atmospheric_head_ft_at_elevation,
     evaluate_check_valve_vr,
     evaluate_valve_tau,
+    vapor_pressure_psig_at_elevation,
 )
 from ._rthym_moc import (
     MOCSolver as _RawMOCSolver,
@@ -220,6 +222,8 @@ class MOCSolver(_RawMOCSolver):
             warnings.warn(grid_msg, UserWarning, stacklevel=2)
         for sp_msg in self.get_standpipe_warnings():
             warnings.warn(sp_msg, UserWarning, stacklevel=2)
+        for sh_msg in self.get_steady_head_warnings():
+            warnings.warn(sh_msg, UserWarning, stacklevel=2)
         return result
 
 __all__ = [
@@ -257,8 +261,10 @@ __all__ = [
     "ValveCurve",
     "__version__",
     "area_ft2_to_m2",
+    "atmospheric_head_ft_at_elevation",
     "evaluate_check_valve_vr",
     "evaluate_valve_tau",
+    "vapor_pressure_psig_at_elevation",
     "area_m2_to_ft2",
     "attach_air_valve_at_chainage",
     "attach_air_valve_at_survey_high_point",
