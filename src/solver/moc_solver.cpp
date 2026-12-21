@@ -242,6 +242,7 @@ void MOCSolver::set_wave_speed_distortion_action(WaveSpeedDistortionAction actio
 
 void MOCSolver::enforceWaveSpeedDistortionPolicy() {
     grid_distortion_warning_.clear();
+    standpipe_warnings_.clear();
     if (max_wave_speed_distortion_ < 0.0) {
         return;
     }
@@ -328,12 +329,21 @@ GridReport MOCSolver::get_grid_report(double dt) {
     }
     dt_ = dt;
     grid_distortion_warning_.clear();
+    standpipe_warnings_.clear();
     initGrid();
     GridReport report = buildGridReport();
     enforceWaveSpeedDistortionPolicy();
     report.distortion_warning = grid_distortion_warning_;
     report.distortion_limit_exceeded = !grid_distortion_warning_.empty();
     return report;
+}
+
+double MOCSolver::get_standpipe_level(const std::string& id) const {
+    auto it = node_idx_map_.find(id);
+    if (it == node_idx_map_.end()) {
+        throw std::invalid_argument("Unknown node id '" + id + "'");
+    }
+    return nodes_[it->second].surge_level_ft;
 }
 
 double MOCSolver::portHeadFt(const DevicePort& dp) const {
@@ -627,7 +637,9 @@ void MOCSolver::initGrid() {
         if (ns.input.type == NodeType::Pump || ns.input.type == NodeType::Turbine)
             ns.command_speed = ns.input.current_speed;
         if (ns.input.type == NodeType::Standpipe) {
-            ns.surge_level_ft = ns.input.head; // initial water-surface elevation (ft HGL)
+            ns.surge_level_ft = std::max(ns.input.elevation, ns.input.head);
+            ns.standpipe_drained = false;
+            ns.standpipe_overflowed = false;
             if (ns.input.tank_area <= 0.0) {
                 ns.input.tank_area = 1e-4;
             }
@@ -1859,27 +1871,103 @@ void MOCSolver::stepMOC() {
             break;
         }
 
-        // ── Open surge tank / standpipe (free surface) ───────────────────
-        // H = current water-surface elevation (= HGL for open-to-atm tank).
-        // dH/dt = Q_net / A_s   (continuity, Wylie & Streeter §7.3)
+        // ── Open surge tank / standpipe (free surface, F11) ──────────────
+        // Supports optional throttling orifice loss (k_open > 0, Wylie & Streeter §7.3),
+        // floor drain clamping (z_floor = elevation) with warning, and optional overflow
+        // spill crest (overflow_elevation > elevation).
         case NodeType::Standpipe: {
-            const double H_t = ns.surge_level_ft;
+            double sum_AB   = 0.0;
+            double sum_AB_C = 0.0;
+            for (int pi : in_pipes) {
+                const double AB = bndry[pi].area / bndry[pi].B;
+                sum_AB_C += AB * bndry[pi].C_P;
+                sum_AB   += AB;
+            }
+            for (int pi : out_pipes) {
+                const double AB = bndry[pi].area / bndry[pi].B;
+                sum_AB_C += AB * bndry[pi].C_M;
+                sum_AB   += AB;
+            }
+            if (sum_AB < 1e-12) break;
+
+            const double z_floor = n.elevation;
+            const double H_t = std::max(z_floor, ns.surge_level_ft);
+            const double H_junc = sum_AB_C / sum_AB;
+
+            // If drained to floor and line head is at/below floor, tank cannot supply outflow:
+            // act as a regular junction (zero tank outflow) until line head rises above floor.
+            if (H_t <= z_floor + 1e-9 && H_junc <= z_floor + 1e-9) {
+                if (!ns.standpipe_drained) {
+                    ns.standpipe_drained = true;
+                    standpipe_warnings_.push_back(
+                        "Standpipe '" + n.id + "' drained to floor elevation (" +
+                        std::to_string(z_floor) + " ft); tank outflow stopped."
+                    );
+                }
+                const double H_P = std::max(H_vap, H_junc);
+                for (int pi : in_pipes) {
+                    const int last = pipes_[pi].num_nodes - 1;
+                    newH[pi][last] = H_P;
+                    newV[pi][last] = (bndry[pi].C_P - H_P) / bndry[pi].B;
+                }
+                for (int pi : out_pipes) {
+                    newH[pi][0] = H_P;
+                    newV[pi][0] = (H_P - bndry[pi].C_M) / bndry[pi].B;
+                }
+                ns.surge_level_ft = z_floor;
+                break;
+            }
+
+            double H_P = H_t;
+            if (n.k_open > 0.0) {
+                // Throttled standpipe orifice: H_P - H_t = K_ori * Q_net * |Q_net|
+                const double d_ft  = std::max(n.diameter, 1e-2) / 12.0;
+                const double A_ori = M_PI_ * (d_ft / 2.0) * (d_ft / 2.0);
+                const double K_ori = n.k_open / (2.0 * g * A_ori * A_ori);
+                const double rhs   = sum_AB_C - sum_AB * H_t;
+                const double Q_est = quadratic_Q(sum_AB * K_ori, 1.0, rhs);
+                H_P = (sum_AB_C - Q_est) / sum_AB;
+            }
+            H_P = std::max(H_vap, H_P);
+
             double net_Q = 0.0; // CFS flowing into the tank (positive = rising)
             for (int pi : in_pipes) {
                 const int last = pipes_[pi].num_nodes - 1;
-                newH[pi][last] = H_t;
-                const double V_new = (bndry[pi].C_P - H_t) / bndry[pi].B;
+                newH[pi][last] = H_P;
+                const double V_new = (bndry[pi].C_P - H_P) / bndry[pi].B;
                 newV[pi][last] = V_new;
                 net_Q += V_new * pipes_[pi].area;
             }
             for (int pi : out_pipes) {
-                newH[pi][0] = H_t;
-                const double V_new = (H_t - bndry[pi].C_M) / bndry[pi].B;
+                newH[pi][0] = H_P;
+                const double V_new = (H_P - bndry[pi].C_M) / bndry[pi].B;
                 newV[pi][0] = V_new;
                 net_Q -= V_new * pipes_[pi].area;
             }
-            // dL/dt = Q_net / A_tank
-            ns.surge_level_ft += (net_Q / n.tank_area) * dt_;
+
+            // Update free-surface water level with floor and optional overflow bounds
+            double H_next = H_t + (net_Q / n.tank_area) * dt_;
+            if (H_next <= z_floor) {
+                H_next = z_floor;
+                if (!ns.standpipe_drained) {
+                    ns.standpipe_drained = true;
+                    standpipe_warnings_.push_back(
+                        "Standpipe '" + n.id + "' drained to floor elevation (" +
+                        std::to_string(z_floor) + " ft); tank outflow stopped."
+                    );
+                }
+            }
+            if (n.overflow_elevation > z_floor && H_next > n.overflow_elevation) {
+                H_next = n.overflow_elevation;
+                if (!ns.standpipe_overflowed) {
+                    ns.standpipe_overflowed = true;
+                    standpipe_warnings_.push_back(
+                        "Standpipe '" + n.id + "' overflowed crest elevation (" +
+                        std::to_string(n.overflow_elevation) + " ft)."
+                    );
+                }
+            }
+            ns.surge_level_ft = H_next;
             break;
         }
 
@@ -2660,6 +2748,41 @@ void MOCSolver::stepMOC() {
 
             const double diam_ft = n.diameter / 12.0;
             const double A_v     = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
+
+            // Suter / IEC 60193 unit-speed turbine discharge characteristic (F11):
+            // Q = G * Q_d * q_u(u) * sqrt(dH / H_d), where u = alpha / sqrt(dH / H_d)
+            // is normalized unit speed n_11 / n_11_rated.
+            // - At synchronous speed (u = 1.0): q_u = 1.0 (exact rated design point).
+            // - At runaway overspeed (u = 1.8): Francis (Ns <= 2500) chokes to q_u = 0.65
+            //   (-35% flow -> positive penstock surge), while axial/Kaplan (Ns >= 5500)
+            //   passes extra flow q_u = 1.18 (+18% flow -> negative penstock wave).
+            if (n.type == NodeType::Turbine && n.design_head > 0.0) {
+                const double alpha_t = std::max(0.0, n.current_speed / 100.0);
+                double dH_est = n.design_head;
+                if (ns.has_resolved_ports && ns.up_port.pipe_idx >= 0 && ns.dn_port.pipe_idx >= 0) {
+                    const double h_u0 = portHeadFt(ns.up_port);
+                    const double h_d0 = portHeadFt(ns.dn_port);
+                    if (h_u0 - h_d0 > 0.05 * n.design_head) {
+                        dH_est = h_u0 - h_d0;
+                    }
+                }
+                const double u_unit = alpha_t / std::sqrt(std::max(dH_est / n.design_head, 0.05));
+                if (u_unit > 1.0) {
+                    const double ns_val = n.specific_speed;
+                    double q_runaway = 0.65; // Radial Francis turbine (Wylie & Streeter / Chaudhry)
+                    if (ns_val >= 5500.0) {
+                        q_runaway = 1.18; // Axial / Kaplan turbine
+                    } else if (ns_val > 2500.0) {
+                        const double w = (ns_val - 2500.0) / 3000.0;
+                        q_runaway = 0.65 * (1.0 - w) + 0.90 * w;
+                    }
+                    // Smooth bounded transition from u = 1.0 (q_u = 1.0) to u = 1.8 (q_u = q_runaway)
+                    const double s_u = std::clamp((u_unit - 1.0) / 0.8, 0.0, 1.25);
+                    const double q_u = std::max(0.25, 1.0 + (q_runaway - 1.0) * (s_u / (0.6 + 0.4 * s_u)));
+                    K = K / (q_u * q_u);
+                }
+            }
+
             const double K_eq    = K / (2.0 * g * A_v * A_v);
 
             if (ns.has_resolved_ports && ns.dn_port.pipe_idx >= 0) {
@@ -2997,17 +3120,27 @@ void MOCSolver::stepMOC() {
                         newV[pi][0] = V_P;
                     }
                 } else {
-                    // Multi-pipe pump: approximate with static head rise
-                    const double H_base = getInitialHead(ns);
-                    const double alpha_hp = ns.has_custom_pump_curve ? ns.pump_curve_a : (4.0 / 3.0) * H_D;
-                    for (int pi : in_pipes)  set_downstream(pi, std::max(H_vap, H_base - alpha_hp * s2));
-                    for (int pi : out_pipes) set_upstream  (pi, std::max(H_vap, H_base + alpha_hp * s2));
-
-                    // Estimate Q for speed decay
+                    // Wet-well single-pipe source pump (F11): solve parabolic pump head-flow
+                    // curve H_out = H_suction + s^2 * H_shutoff - c_curve * Q * |Q| coupled
+                    // with each discharge pipe's C- characteristic instead of constant head.
+                    const double H_shutoff = ns.has_custom_pump_curve ? ns.pump_curve_a : (4.0 / 3.0) * H_D;
+                    const double c_curve = ns.has_custom_pump_curve
+                        ? (ns.pump_curve_b / (GPM_TO_CFS * GPM_TO_CFS))
+                        : (H_D / (3.0 * std::max(Q_D_cfs * Q_D_cfs, 1e-12)));
+                    const double H_suction = n.elevation;
                     double Q_sum = 0.0;
-                    for (int pi : in_pipes) {
-                        int last = pipes_[pi].num_nodes - 1;
-                        Q_sum += newV[pi][last] * pipes_[pi].area;
+                    for (int pi : out_pipes) {
+                        const double B_out = bndry[pi].B / pipes_[pi].area;
+                        const double C_M = bndry[pi].C_M;
+                        double Q_p = quadratic_Q(c_curve, B_out, (H_suction + H_shutoff * s2) - C_M);
+                        if (Q_p < 0.0) Q_p = 0.0;
+                        double H_out = C_M + B_out * Q_p;
+                        if (H_out < H_vap) {
+                            H_out = H_vap;
+                            Q_p = std::max(0.0, (H_vap - C_M) / B_out);
+                        }
+                        set_upstream(pi, H_out);
+                        Q_sum += Q_p;
                     }
                     Q = std::max(0.0, Q_sum);
 
@@ -4093,6 +4226,7 @@ SimResults MOCSolver::run(double total_time_s, double dt,
     profile_stride_       = profile_stride;
     enable_interior_dvcm_ = enable_interior_dvcm;
     grid_distortion_warning_.clear();
+    standpipe_warnings_.clear();
 
     initGrid();
 

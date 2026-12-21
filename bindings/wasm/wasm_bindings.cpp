@@ -212,6 +212,7 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("air_release_diameter", &NodeInput::air_release_diameter)
         .property("design_velocity", &NodeInput::design_velocity)
         .property("tank_area", &NodeInput::tank_area)
+        .property("overflow_elevation", &NodeInput::overflow_elevation)
         .property("gas_volume", &NodeInput::gas_volume)
         .property("tank_volume", &NodeInput::tank_volume)
         .property("polytropic_n", &NodeInput::polytropic_n)

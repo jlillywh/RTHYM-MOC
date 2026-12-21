@@ -218,6 +218,8 @@ class MOCSolver(_RawMOCSolver):
         grid_msg = self.get_grid_distortion_warning()
         if grid_msg:
             warnings.warn(grid_msg, UserWarning, stacklevel=2)
+        for sp_msg in self.get_standpipe_warnings():
+            warnings.warn(sp_msg, UserWarning, stacklevel=2)
         return result
 
 __all__ = [

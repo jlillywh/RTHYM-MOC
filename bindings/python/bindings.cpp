@@ -457,6 +457,7 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("air_release_diameter", &NodeInput::air_release_diameter)
         .def_readwrite("design_velocity",  &NodeInput::design_velocity)
         .def_readwrite("tank_area",        &NodeInput::tank_area)
+        .def_readwrite("overflow_elevation", &NodeInput::overflow_elevation)
         // Hydropneumatic tank fields
         .def_readwrite("gas_volume",       &NodeInput::gas_volume)
         .def_readwrite("tank_volume",      &NodeInput::tank_volume)
@@ -703,6 +704,11 @@ PYBIND11_MODULE(_rthym_moc, m) {
             "Select warn vs error when distortion exceeds set_max_wave_speed_distortion().")
         .def("get_grid_distortion_warning", &MOCSolver::get_grid_distortion_warning,
             "Return the warning message from the last run() or get_grid_report(), or empty if none.")
+        .def("get_standpipe_warnings", &MOCSolver::get_standpipe_warnings,
+            "Return any standpipe drain/overflow warnings recorded during the last run().")
+        .def("get_standpipe_level", &MOCSolver::get_standpipe_level,
+            py::arg("id"),
+            "Return the current free-surface elevation (ft HGL) of a Standpipe node.")
         .def("get_grid_report",
             [](MOCSolver& self, double dt) {
                 return grid_report_to_dict(self.get_grid_report(dt));

@@ -138,6 +138,7 @@ struct NodeInput {
 
     // Open surge tank (Standpipe)
     double  tank_area           = 10.0;  // ft² cross-section of standpipe
+    double  overflow_elevation  = 0.0;   // ft HGL spill crest (F11; <= elevation disables overflow clamp)
 
     // Hydropneumatic (closed pressurized) surge tank
     // Orifice area is derived from the existing `diameter` field (inches).
@@ -415,6 +416,8 @@ struct NodeState {
     // PCV and other rules may override transiently during valve ramping.
     double command_speed = 100.0;
     double surge_level_ft   = 0.0;  // Standpipe current water surface (ft)
+    bool   standpipe_drained    = false; // F11: floor drain clamp & warning state
+    bool   standpipe_overflowed = false; // F11: overflow crest clamp & warning state
     double actual_demand    = 0.0;  // GPM  (updated by solver, Junction/OutflowNode)
     double pdd_ref_head_drop_ft = 0.0; // Steady-state (H0 - z) ft for PDD orifice calibration
     double terminal_valve_k_eq0 = 0.0; // Calibrated open-valve resistance K_eq0 (ft/cfs^2) for 1-in/0-out terminal valves
@@ -544,6 +547,8 @@ public:
         return wave_speed_distortion_action_;
     }
     const std::string& get_grid_distortion_warning() const { return grid_distortion_warning_; }
+    const std::vector<std::string>& get_standpipe_warnings() const { return standpipe_warnings_; }
+    double get_standpipe_level(const std::string& id) const;
 
     // Build the MOC grid for ``dt`` and return Courant-adjusted wave speeds without
     // integrating the transient. Applies the configured distortion warn/error policy.
@@ -600,6 +605,7 @@ private:
     double max_wave_speed_distortion_ = 0.05; // fraction |a'-a|/a (5% default warn); <0 disables check
     WaveSpeedDistortionAction wave_speed_distortion_action_ = WaveSpeedDistortionAction::Warn;
     std::string grid_distortion_warning_;
+    std::vector<std::string> standpipe_warnings_;
     double usf_tau_ = 0.5;               // s  boundary-layer relaxation time constant
     // Brunone (1991) dimensionless USF coefficient.
     //   < 0  (default -1): compute dynamically each timestep via Vardy-Brown (1996)
