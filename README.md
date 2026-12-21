@@ -805,8 +805,10 @@ solver = rthym_moc.MOCSolver()
 | `solver.set_pump_schedule(id, schedule)` | Register a time-varying pump-speed schedule. |
 | `solver.set_demand_schedule(id, schedule)` | Register a time-varying junction demand schedule. |
 | `solver.set_head_schedule(id, schedule)` | Register a time-varying fixed-head schedule for a `PressureBoundary` or `Tank`. |
-| `solver.set_friction_model(model)` | Set the transient friction selector (`TransientFrictionModel`; default `BrunoneIIR`). |
+| `solver.set_friction_model(model)` | Set the transient friction selector (`TransientFrictionModel`; default `VardyBrownIIR`). |
 | `solver.get_friction_model()` | Return the current transient friction selector. |
+| `solver.set_site_elevation(elev_ft)` | Set site elevation (ft ASL) to derive atmospheric head and vapor pressure via US Standard Atmosphere (`atmospheric_head_ft_at_elevation`, `vapor_pressure_psig_at_elevation`). |
+| `solver.get_atmospheric_head_ft()` | Return the active atmospheric head (ft) used by `HydropneumaticTank` and `AirValve`. |
 | `solver.set_cavitation_model(model)` | Set persistent cavitation model (`LegacyClamp` or `DVCM`). |
 | `solver.get_cavitation_model()` | Return the current cavitation model. |
 | `solver.set_enable_interior_dvcm(enable)` | Persistently enable/disable interior-point DVCM (default `False`). |
@@ -829,7 +831,7 @@ output or compatible `run()` metadata.
 ```python
 solver.set_grid_policy(
     max_segments_per_pipe=2000,       # cap segments; 0 = uncapped (legacy behavior)
-    max_wave_speed_distortion=0.15,   # warn/error if |a_adj − a_design| / a_design exceeds this
+    max_wave_speed_distortion=0.05,   # warn/error if |a_adj − a_design| / a_design exceeds this (default 5%)
     distortion_action="warn",         # "warn" or "error"
 )
 ```
@@ -871,7 +873,7 @@ results = solver.run(
 ```
 
 **`friction_model` (transient friction selector).**  When `None` (default), the
-solver uses the mode set by `set_friction_model()` (initially `BrunoneIIR`).
+solver uses the mode set by `set_friction_model()` (initially `VardyBrownIIR`).
 Pass an explicit value to override for a single `run()` without changing the
 persistent setting.  See [Transient friction](#transient-friction) below.
 
@@ -1034,6 +1036,7 @@ rthym_moc.export_study_csv("study_output", summary)  # node_envelopes.csv, pipe_
 | `format_study_table_si(summary)` | Plain-text SI table for logs or reports |
 | `export_study_csv_si(directory, summary)` | Write SI envelope CSVs plus metadata JSON |
 | `head_to_pressure_kpa(head_m, elevation_m)` | Convert piezometric head to gauge pressure (kPa) |
+| `ScenarioStudy` / `compare_scenarios(...)` | Compare baseline vs protection alternatives side by side with baseline deltas and optional `run_acceptance_checks` screening (`format_scenario_comparison`, `export_scenario_comparison_csv`, `export_scenario_comparison_json`; see `examples/scenario_comparison_study.py`) |
 
 A `StudySummary` has three top-level keys:
 
@@ -1288,6 +1291,9 @@ schedule = [
 solver.set_valve_schedule("V1", schedule)
 results = solver.run(total_time=5.0, dt=0.01)
 ```
+
+**Native valve characteristic curves (`ValveCurve`) & dynamic check valves (`CheckValveType`):**
+`NodeInput.valve_curve` maps stroke opening $s \in [0, 1]$ to dimensionless discharge $\tau(s)$ using `ValveCurve.Linear`, `Gate`, `Butterfly`, `Globe`, `PowerLaw`, or `Custom` (inspect directly via `evaluate_valve_tau()`), and setting `NodeInput.diameter = 0.0` auto-sizes an inline valve to its connected pipe diameter. For check valves, `NodeInput.check_valve_type` supports `CheckValveType.Ideal`, `Swing`, `TiltingDisc`, `DualPlate`, `Nozzle`, or `Custom` Thorley reverse-flow slam curves (`evaluate_check_valve_vr()`).
 
 ## Operational Controls & Event Logic
 
@@ -1839,8 +1845,9 @@ For `initial_flows`, use the original EPANET link ID for pumps and valves (e.g. 
 | `[VALVES]` | `Valve` node + two stub pipes (TCV, PRV, PSV, PBV) |
 | `[PATTERNS]` | Demand multipliers (see limitations) |
 | `[DEMANDS]` | Junction demand with pattern multiplier at index 0 |
-| `[CONTROLS]` | Simple `LINK … STATUS OPEN\|CLOSED AT TIME …` rows → pump/valve schedules |
-| `[TIMES]` | Patten timestep (hours → seconds) |
+| `[CONTROLS]` | `LINK … [STATUS\|SETTING] OPEN\|CLOSED\|<num> AT TIME …` → pump/valve schedules; `IF NODE <nid> ABOVE\|BELOW <val>` → `ControlType.Threshold` or paired `ControlType.Deadband` hysteresis |
+| `[RULES]` | Single-clause `RULE … / IF NODE\|TANK\|JUNCTION … LEVEL\|PRESSURE\|HEAD ABOVE\|BELOW … / THEN PUMP\|VALVE\|LINK … STATUS\|SETTING IS …` → `ControlType.Threshold` / paired `ControlType.Deadband` |
+| `[TIMES]` | Pattern timestep (hours → seconds) |
 | `[CURVES]` | Pump design points |
 | `[OPTIONS]` | `Units`, `Headloss` formula |
 | `[RTHYM]` | Surge-device overrides (`Standpipe`, `HydropneumaticTank`, `AirValve`, `CheckValve`); optional `PipeID PipeElevation chainage=elevation …` survey rows; units follow `[OPTIONS] Units` |
@@ -1871,8 +1878,8 @@ Use these IDs when calling `set_valve_schedule()`, `set_pump_speed()`, or access
 - **FCV / GPV** valve types are not supported and are treated as fully-open valves.
 - **Minor losses** (`[PIPES]` column 7) are imported as a dimensionless local-loss coefficient `K`, included in the initial steady headloss, and then applied as distributed resistance across the pipe during the transient. This is an approximation of a truly lumped fitting loss, but dedicated regression benchmarks are included to quantify the mismatch.
 - **Demand patterns** — `[PATTERNS]` with `[JUNCTIONS]` / `[DEMANDS]` apply multiplier at index 0 to initial demand; multi-point patterns become `set_demand_schedule()`. Pattern timestep comes from `[TIMES]` (hours → seconds). See [`docs/import_fidelity.md`](docs/import_fidelity.md).
-- **Simple controls** — `[CONTROLS]` rows of the form `LINK <id> STATUS OPEN|CLOSED AT TIME <hours>` map to pump/valve schedules on `_PUMP_<id>` / `_VALVE_<id>`. `[RULES]` and NODE-based controls are not imported.
-- **Check valves** (`CV` status on a pipe) are imported as generated inline `CheckValve` nodes with split pipes. The model supports exponential slam dynamics via `closure_time` (default 0.03 s) and optional `flipped` orientation.
+- **Controls & rules** — `[CONTROLS]` imports `LINK <id> [STATUS|SETTING] <OPEN|CLOSED|num> AT TIME <hours>` schedules and `IF NODE <nid> ABOVE|BELOW <val>` threshold rules (automatically pairing matching low/high rules into `ControlType.Deadband` fill/drain hysteresis). `[RULES]` imports single-clause `IF NODE|TANK|JUNCTION ... LEVEL|PRESSURE|HEAD ABOVE|BELOW ... THEN PUMP|VALVE|LINK ... STATUS|SETTING IS ...` blocks; multi-clause (`AND`/`OR`/`ELSE`/`PRIORITY`) or `CLOCKTIME` rules emit a `UserWarning`. See [`docs/import_fidelity.md`](docs/import_fidelity.md).
+- **Check valves** (`CV` status on a pipe) are imported as generated inline `CheckValve` nodes with split pipes. The model supports both exponential closure (`closure_time`, default 0.03 s) and Thorley dynamic reverse-flow slam via `CheckValveType` (`Ideal`, `Swing`, `TiltingDisc`, `DualPlate`, `Nozzle`, `Custom`), plus optional `flipped` orientation.
 
 See `examples/load_from_inp.py` for a complete worked example. Import fidelity details and roadmap status: [`docs/import_fidelity.md`](docs/import_fidelity.md).
 
@@ -1917,10 +1924,13 @@ where $B = a/g$ (ft·s²/ft = s²) is the pipe impedance and $R = f \Delta x / (
 
 ### Transient friction
 
-The solver exposes four friction modes through `rthym_moc.TransientFrictionModel`.
-**Default is `BrunoneIIR`**, which preserves pre–Phase 6 behavior (IIR-filtered
-Brunone / Vardy–Brown unsteady friction with fixed Darcy $f$ from the initial
-Hazen–Williams steady state).
+The solver exposes five friction modes through `rthym_moc.TransientFrictionModel`
+(alongside native `FrictionFormula.HazenWilliams`, `DarcyWeisbach`, and
+`ChezyManning` steady-loss formulas on `PipeInput.friction_formula`).
+**Default is `VardyBrownIIR`**, providing physically grounded unsteady wall-shear
+weighting across all frequencies without timestep-dependent peak inflation.
+Legacy **`BrunoneIIR`** remains selectable for backward-compatibility comparisons
+but emits a `DeprecationWarning` and is not recommended for design.
 
 ```python
 import rthym_moc
@@ -1940,23 +1950,24 @@ results = solver.run(
 
 | Mode | Steady resistance $R$ | Unsteady term (USF) | Typical use |
 |------|----------------------|---------------------|-------------|
-| **`BrunoneIIR`** (default) | Fixed $f$ from initial $Q$ | IIR residual $(V - \bar V)$; `usf_tau` sets filter time constant | General transients; backward-compatible default |
+| **`VardyBrownIIR`** (default) | Variable $f(V)$ | Vardy–Brown (1995) convolution of past accelerations with $W(\tau)=A^*e^{-B^*\tau}/\sqrt{\tau}$, written as a sum of exponentials and advanced recursively (Vítkovský et al. 2004); `usf_tau` is not used | Physically based design default at every frequency, including short-pipe resonances and long mains |
 | **`Steady`** | Fixed $f$ | None | Baseline without USF; equivalent to `k_bru = 0` for damping |
-| **`QuasiSteady`** | Variable $f(V)$ recomputed from Hazen–Williams at each characteristic foot | None | Long lines where local velocity changes friction but USF is omitted |
-| **`VardyBrownIIR`** | Variable $f(V)$ | Vardy–Brown (1995) convolution of past accelerations with $W(\tau)=A^*e^{-B^*\tau}/\sqrt{\tau}$, written as a sum of exponentials and advanced recursively (Vítkovský et al. 2004); `usf_tau` is not used | Physically based damping at every frequency, including short-pipe resonances |
-| **`Vitkovsky`** | Fixed $f$ | Bergant acceleration: temporal $(V - V^{n-1})$ minus convective $a\,\mathrm{sign}(V)\,|\partial V/\partial x|\,\Delta t$ | Stronger multi-period envelope decay on long pipelines |
+| **`QuasiSteady`** | Variable $f(V)$ recomputed at each characteristic foot | None | Screening runs where local velocity changes friction without an explicit USF term |
+| **`Vitkovsky`** | Fixed $f$ | Bergant acceleration: temporal $(V - V^{n-1})$ minus convective $a\,\mathrm{sign}(V)\,|\partial V/\partial x|\,\Delta t$ | Alternative instantaneous-acceleration unsteady friction model |
+| **`BrunoneIIR`** (deprecated) | Fixed $f$ from initial $Q$ | IIR residual $(V - \bar V)$; `usf_tau` sets filter time constant | Legacy comparison only (emits `DeprecationWarning`; over-predicts first peaks and depends on $\Delta t$) |
 
 **Mode selection guidance.**
 
-- Leave the default **`BrunoneIIR`** unless you are studying friction-model
-  sensitivity or need long-line envelope decay (Phase 6 / LP-07).
+- Use the default **`VardyBrownIIR`** for engineering design studies and general
+  transients.
 - Use **`Steady`** for a fixed-$f$ reference with no unsteady correction.
 - Use **`QuasiSteady`** when friction should track instantaneous local velocity
   (variable Darcy $f$) but you do not want an explicit USF term — common in
   screening studies on multi-mile pipes.
-- Use **`Vitkovsky`** when late-time oscillation peaks should dissipate faster
-  than quasi-steady on long transmission mains; validated directionally in
-  `tests/test_transient_friction_model.py` (`@pytest.mark.slow`).
+- Use **`Vitkovsky`** for instantaneous-acceleration unsteady-friction
+  sensitivity checks.
+- Avoid **`BrunoneIIR`** for design (kept only for backward-compatibility
+  regression comparisons).
 
 Legacy knobs **`k_bru`** and **`usf_tau`** remain available: `k_bru` scales the
 USF coefficient for `BrunoneIIR` and `Vitkovsky`; `usf_tau` controls the IIR
