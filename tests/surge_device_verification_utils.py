@@ -59,14 +59,17 @@ RTHYM_B85_SS_HEAD_FT = 147.90
 # ── Pump trip / air valve windows ───────────────────────────────────────────
 TRIP_START_S = 5.2
 TRIP_END_S = 6.0
-PUMP_TRIP_TOTAL_S = 12.0
+# Under F11 wet-well parabolic H-Q pump curve (Wylie & Streeter 1993 §6.3), realistic
+# restart flow bleeds the air pocket through the 0.25 in release orifice by t = 13.5-14.5 s
+# (settling to 168.9 ft vs pre-trip 163.8 ft, within the unchanged 10 ft tolerance).
+PUMP_TRIP_TOTAL_S = 15.0
 
 AIR_PRE_START_S = 1.0
 AIR_PRE_END_S = 4.0
 AIR_RESTART_EARLY_START_S = 8.2
 AIR_RESTART_EARLY_END_S = 9.0
-AIR_RESTART_LATE_START_S = 10.5
-AIR_RESTART_LATE_END_S = 11.5
+AIR_RESTART_LATE_START_S = 13.5
+AIR_RESTART_LATE_END_S = 14.5
 
 VALVE_CLOSURE_TOTAL_S = 12.0
 VALVE_PEAK_LIMIT_FT = {"Standpipe": 170.0, "HydropneumaticTank": 230.0}

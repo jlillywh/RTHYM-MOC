@@ -142,16 +142,23 @@ def test_set_generator_connected_api():
 
 
 def test_turbine_zero_inertia_instant_runaway():
-    """Verify that a turbine with zero inertia instantly jumps to runaway speed."""
+    """Verify that a zero-inertia Francis turbine jumps immediately to runaway speed and tracks Suter surge head.
+
+    Under IEC 60193 / Suter unit-speed coupling (F11; Chaudhry 2014 Ch. 5; Wylie & Streeter
+    1993 Ch. 7), runaway speed u ~ 1.80 chokes Francis discharge q_u(u) < 1, raising penstock
+    head dH above H_d = 120 ft, which pushes zero-inertia equilibrium speed
+    alpha_runaway = u_runaway * sqrt(dH / H_d) smoothly above the initial 179.2% (~196.6%).
+    """
     solver = _build_test_network(inertia_wr2=0.0, has_power=False)
     results = solver.run(total_time=0.5, dt=0.01)
     speeds = np.asarray(results["turbine_speed"]["Turbine_A"])
 
-    # Instant runaway speed should be ~180.0% of rated at design head difference (120ft)
+    # Instant runaway speed at t=0 (dH = H_d = 120 ft) is ~180.0% of rated
     assert speeds[0] > 175.0
     assert speeds[0] < 185.0
-    # Over time, speeds remain constant if heads are constant
-    assert abs(speeds[-1] - speeds[0]) < 2.0
+    # Coupled Francis runaway choking raises penstock dH > H_d -> speed rises above initial runaway
+    assert speeds[-1] > speeds[0]
+    assert speeds[-1] < 220.0
 
 
 def test_turbine_inertia_acceleration_comparison():

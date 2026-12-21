@@ -46,12 +46,18 @@ from ._rthym_moc import (
     PSI_TO_FT,
     PSI_TO_FT_EXACT,
     CavitationModel,
+    CheckValveType,
     ControlRuleInput,
     ControlType,
     FrictionFormula,
     NodeInput,
     PipeInput,
     TransientFrictionModel,
+    ValveCurve,
+    atmospheric_head_ft_at_elevation,
+    evaluate_check_valve_vr,
+    evaluate_valve_tau,
+    vapor_pressure_psig_at_elevation,
 )
 from ._rthym_moc import (
     MOCSolver as _RawMOCSolver,
@@ -214,6 +220,10 @@ class MOCSolver(_RawMOCSolver):
         grid_msg = self.get_grid_distortion_warning()
         if grid_msg:
             warnings.warn(grid_msg, UserWarning, stacklevel=2)
+        for sp_msg in self.get_standpipe_warnings():
+            warnings.warn(sp_msg, UserWarning, stacklevel=2)
+        for sh_msg in self.get_steady_head_warnings():
+            warnings.warn(sh_msg, UserWarning, stacklevel=2)
         return result
 
 __all__ = [
@@ -238,6 +248,7 @@ __all__ = [
     "PSI_TO_FT_EXACT",
     "PSI_TO_KPA",
     "CavitationModel",
+    "CheckValveType",
     "ControlRuleInput",
     "ControlType",
     "FrictionFormula",
@@ -247,9 +258,11 @@ __all__ = [
     "PipeNetwork",
     "SplitPipeAtChainageResult",
     "TransientFrictionModel",
+    "ValveCurve",
     "__version__",
     "area_ft2_to_m2",
     "area_m2_to_ft2",
+    "atmospheric_head_ft_at_elevation",
     "attach_air_valve_at_chainage",
     "attach_air_valve_at_survey_high_point",
     "cavitation_summary",
@@ -259,6 +272,8 @@ __all__ = [
     "diameter_in_to_mm",
     "diameter_mm_to_in",
     "elevation_at_chainage_ft",
+    "evaluate_check_valve_vr",
+    "evaluate_valve_tau",
     "export_study_csv",
     "export_study_csv_si",
     "export_study_json",
@@ -295,6 +310,7 @@ __all__ = [
     "summarize_study",
     "summarize_study_si",
     "survey_high_point_chainage_ft",
+    "vapor_pressure_psig_at_elevation",
     "velocity_fts_to_ms",
     "velocity_ms_to_fts",
     "volume_ft3_to_m3",

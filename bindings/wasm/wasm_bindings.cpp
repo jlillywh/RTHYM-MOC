@@ -94,6 +94,14 @@ emscripten::val convert_snapshot_to_val(const StepSnapshot& snapshot) {
 //   followed by num_nodes * 23 doubles, then num_links * 2 doubles.
 // Per-pipe grid from the last initGrid(): one object per pipe so the UI can warn
 // when the solver had to change a pipe's wave speed (too short for dt, or capped).
+emscripten::val string_vec_to_val(const std::vector<std::string>& items) {
+    emscripten::val out = emscripten::val::array();
+    for (const auto& s : items) {
+        out.call<void>("push", s);
+    }
+    return out;
+}
+
 emscripten::val get_pipe_grid_view(const MOCSolver& solver) {
     const GridReport rep = solver.current_grid_report();
     emscripten::val out = emscripten::val::array();
@@ -162,6 +170,22 @@ emscripten::val get_packed_step_snapshot_view(const MOCSolver& solver) {
 }
 
 EMSCRIPTEN_BINDINGS(rthym_moc) {
+    enum_<ValveCurve>("ValveCurve")
+        .value("Linear", ValveCurve::Linear)
+        .value("Gate", ValveCurve::Gate)
+        .value("Butterfly", ValveCurve::Butterfly)
+        .value("Globe", ValveCurve::Globe)
+        .value("PowerLaw", ValveCurve::PowerLaw)
+        .value("Custom", ValveCurve::Custom);
+
+    enum_<CheckValveType>("CheckValveType")
+        .value("Ideal", CheckValveType::Ideal)
+        .value("Swing", CheckValveType::Swing)
+        .value("TiltingDisc", CheckValveType::TiltingDisc)
+        .value("DualPlate", CheckValveType::DualPlate)
+        .value("Nozzle", CheckValveType::Nozzle)
+        .value("Custom", CheckValveType::Custom);
+
     class_<NodeInput>("NodeInput")
         .constructor<>()
         .property("id", &NodeInput::id)
@@ -185,6 +209,8 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("design_head", &NodeInput::design_head)
         .property("design_flow", &NodeInput::design_flow)
         .property("k_open", &NodeInput::k_open)
+        .property("valve_curve", &NodeInput::valve_curve)
+        .property("valve_curve_exponent", &NodeInput::valve_curve_exponent)
         .property("set_head", &NodeInput::set_head)
         .property("opening_time", &NodeInput::opening_time)
         .property("closing_time", &NodeInput::closing_time)
@@ -194,6 +220,7 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("air_release_diameter", &NodeInput::air_release_diameter)
         .property("design_velocity", &NodeInput::design_velocity)
         .property("tank_area", &NodeInput::tank_area)
+        .property("overflow_elevation", &NodeInput::overflow_elevation)
         .property("gas_volume", &NodeInput::gas_volume)
         .property("tank_volume", &NodeInput::tank_volume)
         .property("polytropic_n", &NodeInput::polytropic_n)
@@ -201,6 +228,9 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("loss_coeff_out",   &NodeInput::loss_coeff_out)
         .property("closure_time",     &NodeInput::closure_time)
         .property("flipped",          &NodeInput::flipped)
+        .property("check_valve_type", &NodeInput::check_valve_type)
+        .property("check_valve_thorley_coeff", &NodeInput::check_valve_thorley_coeff)
+        .property("check_valve_thorley_exp", &NodeInput::check_valve_thorley_exp)
         .property("upstream_pipe",    &NodeInput::upstream_pipe)
         .property("inertia_wr2",      &NodeInput::inertia_wr2)
         .property("speed_rpm",        &NodeInput::speed_rpm)
@@ -301,6 +331,19 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .function("get_max_segments_per_pipe", &MOCSolver::get_max_segments_per_pipe)
         .function("set_interpolation_mode", &MOCSolver::set_interpolation_mode)
         .function("get_interpolation_mode", &MOCSolver::get_interpolation_mode)
+        .function("set_site_elevation", &MOCSolver::set_site_elevation)
+        .function("get_atmospheric_head_ft", &MOCSolver::get_atmospheric_head_ft)
+        .function("get_standpipe_level", &MOCSolver::get_standpipe_level)
+        .function("get_standpipe_warnings", +[](const MOCSolver& solver) {
+            return string_vec_to_val(solver.get_standpipe_warnings());
+        })
+        .function("get_steady_head_warnings", +[](const MOCSolver& solver) {
+            return string_vec_to_val(solver.get_steady_head_warnings());
+        })
+        .class_function("atmospheric_head_ft_at_elevation", &MOCSolver::atmospheric_head_ft_at_elevation)
+        .class_function("vapor_pressure_psig_at_elevation", +[](double elev_ft, double temp_f) {
+            return MOCSolver::vapor_pressure_psig_at_elevation(elev_ft, temp_f);
+        })
         .function("get_step_results", +[](const MOCSolver& solver) {
             return convert_snapshot_to_val(solver.capture_step_snapshot());
         })

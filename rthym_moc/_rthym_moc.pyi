@@ -55,6 +55,24 @@ class GridReportDict(TypedDict, total=False):
     distortion_limit_exceeded: bool
 
 
+class ValveCurve:
+    Linear: ValveCurve
+    Gate: ValveCurve
+    Butterfly: ValveCurve
+    Globe: ValveCurve
+    PowerLaw: ValveCurve
+    Custom: ValveCurve
+
+
+class CheckValveType:
+    Ideal: CheckValveType
+    Swing: CheckValveType
+    TiltingDisc: CheckValveType
+    DualPlate: CheckValveType
+    Nozzle: CheckValveType
+    Custom: CheckValveType
+
+
 class NodeInput:
     id: str
     type: str
@@ -71,6 +89,9 @@ class NodeInput:
     design_flow: float
     pump_curve: list[tuple[float, float]]
     k_open: float
+    valve_curve: ValveCurve
+    valve_curve_exponent: float
+    valve_tau_curve: list[tuple[float, float]]
     set_head: float
     opening_time: float
     closing_time: float
@@ -80,6 +101,7 @@ class NodeInput:
     air_release_diameter: float
     design_velocity: float
     tank_area: float
+    overflow_elevation: float
     gas_volume: float
     tank_volume: float
     polytropic_n: float
@@ -88,6 +110,10 @@ class NodeInput:
     closure_time: float
     closure_damping: float
     flipped: bool
+    check_valve_type: CheckValveType
+    check_valve_thorley_coeff: float
+    check_valve_thorley_exp: float
+    check_valve_thorley_curve: list[tuple[float, float]]
     upstream_pipe: str
     inertia_wr2: float
     speed_rpm: float
@@ -199,6 +225,14 @@ class MOCSolver:
     def get_max_wave_speed_distortion(self) -> float: ...
     def set_wave_speed_distortion_action(self, action: str) -> None: ...
     def get_grid_distortion_warning(self) -> str: ...
+    def get_standpipe_warnings(self) -> list[str]: ...
+    def get_steady_head_warnings(self) -> list[str]: ...
+    def get_standpipe_level(self, id: str) -> float: ...
+    def set_site_elevation(self, elev_ft: float) -> None: ...
+    def get_site_elevation(self) -> float: ...
+    def get_atmospheric_head_ft(self) -> float: ...
+    def get_pipe_friction_factor(self, pipe_id: str) -> float: ...
+    def get_pipe_vb_b_star(self, pipe_id: str) -> float: ...
     def get_grid_report(self, dt: float) -> GridReportDict: ...
     def initGrid(self) -> None: ...
     def stepMOC(self) -> None: ...
@@ -226,6 +260,12 @@ class MOCSolver:
         enable_interior_dvcm: bool = False,
         friction_model: TransientFrictionModel | None = None,
     ) -> SimResultsDict: ...
+
+
+def evaluate_valve_tau(node: NodeInput, setting_pct: float) -> float: ...
+def evaluate_check_valve_vr(node: NodeInput, decel_fps2: float) -> float: ...
+def atmospheric_head_ft_at_elevation(elev_ft: float) -> float: ...
+def vapor_pressure_psig_at_elevation(elev_ft: float, temp_f: float = 68.0) -> float: ...
 
 
 G_FT_S2: float

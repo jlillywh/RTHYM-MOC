@@ -73,6 +73,24 @@ enum class CavityRegime {
 NodeType parseNodeType(const std::string& s);
 std::string nodeTypeToStr(NodeType t);
 
+enum class ValveCurve {
+    Linear    = 0, // tau(s) = s  (linear effective opening; backward-compatible default)
+    Gate      = 1, // Circular-port wedge gate valve (cuts most flow in last 10-20% of stroke)
+    Butterfly = 2, // 0-90 deg butterfly disc (AWWA C504 / Chaudhry characteristic)
+    Globe     = 3, // Globe throttling plug valve (concave quick-opening/linear characteristic)
+    PowerLaw  = 4, // Wylie & Streeter tau(s) = (s/100)^(valve_curve_exponent)
+    Custom    = 5, // Piecewise-linear interpolation on valve_tau_curve [(stroke_pct, tau), ...]
+};
+
+enum class CheckValveType {
+    Ideal       = 0, // Ideal zero-reverse-flow check valve (backward-compatible default)
+    Swing       = 1, // Heavy free-swinging disc (Thorley/Provoost high-slam curve)
+    TiltingDisc = 2, // Tilting-disc check valve (moderate slam)
+    DualPlate   = 3, // Spring-loaded wafer / dual-plate check valve (low slam)
+    Nozzle      = 4, // Axial spring-loaded nozzle check valve (very low / non-slam)
+    Custom      = 5, // Custom Thorley curve [(dvdt_fps2, vr_fps), ...] or power-law coeff/exp
+};
+
 // ── User-facing input structs ────────────────────────────────────────────────
 
 struct NodeInput {
@@ -105,8 +123,11 @@ struct NodeInput {
 
     // Valve / Turbine / SurgeReliefValve fields
     double  current_setting     = 100.0; // % open (100 = fully open)
-    double  diameter            = 8.0;   // inches (valve orifice / turbine runner)
+    double  diameter            = 0.0;   // inches; 0 = auto (connected pipe diameter for Valve/PRV/PSV/PBV, 8.0 for Tank/AirValve/SRV/Turbine)
     double  k_open              = 0.0;   // residual fully-open loss K (Valve; 0 = legacy zero loss at 100%)
+    ValveCurve valve_curve      = ValveCurve::Linear; // stroke % -> effective discharge opening tau(s) (F9)
+    double  valve_curve_exponent = 1.0;  // PowerLaw exponent Em in tau = (s/100)^Em (e.g. 1.5 for Wylie & Streeter)
+    std::vector<std::pair<double, double>> valve_tau_curve; // Custom (stroke_pct in [0,100], tau in [0,1])
     double  set_head            = 0.0;   // ft HGL trigger setpoint for SurgeReliefValve (0 = legacy fallback to head)
     double  opening_time        = 0.02;  // s, SRV full-stroke opening time (smooth proportional ramp)
     double  closing_time        = 0.20;  // s, SRV full-stroke closing time (smooth proportional ramp)
@@ -117,6 +138,7 @@ struct NodeInput {
 
     // Open surge tank (Standpipe)
     double  tank_area           = 10.0;  // ft² cross-section of standpipe
+    double  overflow_elevation  = 0.0;   // ft HGL spill crest (F11; <= elevation disables overflow clamp)
 
     // Hydropneumatic (closed pressurized) surge tank
     // Orifice area is derived from the existing `diameter` field (inches).
@@ -126,6 +148,10 @@ struct NodeInput {
     double  loss_coeff_in       = 0.7;   // C_in  orifice discharge coeff for inflow (water entering)
     double  loss_coeff_out      = 0.7;   // C_out orifice discharge coeff for outflow (water leaving)
     bool    flipped             = false; // check valve direction flipped
+    CheckValveType check_valve_type = CheckValveType::Ideal; // F10: dynamic reverse-flow & Thorley slam model
+    double  check_valve_thorley_coeff = 0.0; // Custom power-law C in V_R(ft/s) = C * |dV/dt(ft/s^2)|^p
+    double  check_valve_thorley_exp   = 0.5; // Custom power-law exponent p (default 0.5)
+    std::vector<std::pair<double, double>> check_valve_thorley_curve; // Custom (|dV/dt| ft/s^2, V_R ft/s) table
     std::string upstream_pipe;           // Optional explicit upstream pipe id for orientation-free inline devices (F5)
 };
 
@@ -336,6 +362,8 @@ struct PipeState {
     std::vector<double> vb_dv;      // scratch ΔV = V - vb_v_last    [num_nodes]
     std::vector<double> vb_sum;     // Σ_k y_k at each grid point    [num_nodes]
     double vb_coeff = 0.0;          // B·Δt·16ν/D² : head term = vb_coeff · Σ_k y_k
+    bool   vb_started_laminar = false; // F13: rebuild f & B* once turbulent flow develops
+    double vb_b_star = 0.0;            // F13: active Vardy-Brown decay parameter B*
     // Viscoelastic wall (retarded hoop strain, Kelvin-Voigt elements). Built lazily on the
     // first step from the steady heads (the strain reference H0).
     bool   ve_on = false;
@@ -369,6 +397,13 @@ struct NodeState {
         double valve_position = 1.0;     // 1.0 = fully open, 0.0 = fully closed
         double valve_velocity = 0.0;     // rate of closure/opening (1/s)
         bool is_closing = false;         // true if closure is in progress
+        bool cv_closed = false;          // F10: dynamic check-valve seated state
+        bool cv_slam_next_step = false;  // F10: seat on next step after hitting exact V_R
+        double cv_prev_v_fps = 0.0;      // F10: signed forward pipe velocity (ft/s) from previous step
+        double cv_decel_fps2 = 0.0;      // F10: tracked forward deceleration |dV/dt| (ft/s^2)
+        double cv_vr_target_fps = 0.0;   // F10: Thorley reverse closure velocity target (ft/s)
+        double cv_last_closure_vr_fps = 0.0;
+        double cv_last_closure_decel_fps2 = 0.0;
     // True volume-tracking DVCM state (F3)
     bool cavity_active = false;
     double cavity_volume_ft3 = 0.0;
@@ -383,6 +418,8 @@ struct NodeState {
     // PCV and other rules may override transiently during valve ramping.
     double command_speed = 100.0;
     double surge_level_ft   = 0.0;  // Standpipe current water surface (ft)
+    bool   standpipe_drained    = false; // F11: floor drain clamp & warning state
+    bool   standpipe_overflowed = false; // F11: overflow crest clamp & warning state
     double actual_demand    = 0.0;  // GPM  (updated by solver, Junction/OutflowNode)
     double pdd_ref_head_drop_ft = 0.0; // Steady-state (H0 - z) ft for PDD orifice calibration
     double terminal_valve_k_eq0 = 0.0; // Calibrated open-valve resistance K_eq0 (ft/cfs^2) for 1-in/0-out terminal valves
@@ -512,6 +549,18 @@ public:
         return wave_speed_distortion_action_;
     }
     const std::string& get_grid_distortion_warning() const { return grid_distortion_warning_; }
+    const std::vector<std::string>& get_standpipe_warnings() const { return standpipe_warnings_; }
+    const std::vector<std::string>& get_steady_head_warnings() const { return steady_head_warnings_; }
+    double get_standpipe_level(const std::string& id) const;
+    void   set_site_elevation(double elev_ft);
+    double get_site_elevation() const { return site_elevation_ft_; }
+    double get_atmospheric_head_ft() const { return atmospheric_head_ft_; }
+    double get_pipe_friction_factor(const std::string& pipe_id) const;
+    double get_pipe_vb_b_star(const std::string& pipe_id) const;
+
+    // Standard atmosphere helpers (F13)
+    static double atmospheric_head_ft_at_elevation(double elev_ft);
+    static double vapor_pressure_psig_at_elevation(double elev_ft, double temp_f = 68.0);
 
     // Build the MOC grid for ``dt`` and return Courant-adjusted wave speeds without
     // integrating the transient. Applies the configured distortion warn/error policy.
@@ -520,6 +569,12 @@ public:
     GridReport current_grid_report() const { return buildGridReport(); }
 
     StepSnapshot capture_step_snapshot() const;
+
+    // Evaluate dimensionless effective discharge opening tau in [0, 1] from stroke % (F9).
+    static double evaluate_valve_tau(const NodeInput& n, double setting_pct);
+
+    // Evaluate Thorley reverse closure velocity V_R (ft/s) from liquid deceleration |dV/dt| (ft/s^2) (F10).
+    static double evaluate_check_valve_vr(const NodeInput& n, double decel_fps2);
 
 private:
     // User inputs (persistent across run() calls)
@@ -562,6 +617,10 @@ private:
     double max_wave_speed_distortion_ = 0.05; // fraction |a'-a|/a (5% default warn); <0 disables check
     WaveSpeedDistortionAction wave_speed_distortion_action_ = WaveSpeedDistortionAction::Warn;
     std::string grid_distortion_warning_;
+    std::vector<std::string> standpipe_warnings_;
+    std::vector<std::string> steady_head_warnings_;
+    double site_elevation_ft_ = 0.0;
+    double atmospheric_head_ft_ = 33.9;
     double usf_tau_ = 0.5;               // s  boundary-layer relaxation time constant
     // Brunone (1991) dimensionless USF coefficient.
     //   < 0  (default -1): compute dynamically each timestep via Vardy-Brown (1996)

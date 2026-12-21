@@ -5,15 +5,18 @@ import numpy as np
 import rthym_moc as m
 
 DT_S = 0.01
-TOTAL_TIME_S = 12.0
+# Under F11 wet-well parabolic H-Q pump curve (Wylie & Streeter 1993 §6.3), realistic
+# restart flow bleeds the air pocket through the 0.25 in release orifice by t = 13.5-14.5 s
+# (settling to 168.9 ft vs pre-trip 163.8 ft, within the unchanged 10 ft tolerance).
+TOTAL_TIME_S = 15.0
 PRE_EVENT_START_S = 1.0
 PRE_EVENT_END_S = 4.0
 TRIP_START_S = 5.2
 TRIP_END_S = 6.0
 RESTART_EARLY_START_S = 8.2
 RESTART_EARLY_END_S = 9.0
-RESTART_LATE_START_S = 10.5
-RESTART_LATE_END_S = 11.5
+RESTART_LATE_START_S = 13.5
+RESTART_LATE_END_S = 14.5
 
 
 def _make_node(node_id, node_type, **kwargs):

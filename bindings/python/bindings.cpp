@@ -333,6 +333,24 @@ PYBIND11_MODULE(_rthym_moc, m) {
           Time             : s
     )pbdoc";
 
+    py::enum_<ValveCurve>(m, "ValveCurve")
+        .value("Linear",    ValveCurve::Linear)
+        .value("Gate",      ValveCurve::Gate)
+        .value("Butterfly", ValveCurve::Butterfly)
+        .value("Globe",     ValveCurve::Globe)
+        .value("PowerLaw",  ValveCurve::PowerLaw)
+        .value("Custom",    ValveCurve::Custom)
+        .export_values();
+
+    py::enum_<CheckValveType>(m, "CheckValveType")
+        .value("Ideal",       CheckValveType::Ideal)
+        .value("Swing",       CheckValveType::Swing)
+        .value("TiltingDisc", CheckValveType::TiltingDisc)
+        .value("DualPlate",   CheckValveType::DualPlate)
+        .value("Nozzle",      CheckValveType::Nozzle)
+        .value("Custom",      CheckValveType::Custom)
+        .export_values();
+
     // ── NodeInput ──────────────────────────────────────────────────────────
     py::class_<NodeInput>(m, "NodeInput",
         R"pbdoc(
@@ -427,6 +445,9 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("design_flow",      &NodeInput::design_flow)
         .def_readwrite("pump_curve",       &NodeInput::pump_curve)
         .def_readwrite("k_open",           &NodeInput::k_open)
+        .def_readwrite("valve_curve",      &NodeInput::valve_curve)
+        .def_readwrite("valve_curve_exponent", &NodeInput::valve_curve_exponent)
+        .def_readwrite("valve_tau_curve",  &NodeInput::valve_tau_curve)
         .def_readwrite("set_head",         &NodeInput::set_head)
         .def_readwrite("opening_time",     &NodeInput::opening_time)
         .def_readwrite("closing_time",     &NodeInput::closing_time)
@@ -436,6 +457,7 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("air_release_diameter", &NodeInput::air_release_diameter)
         .def_readwrite("design_velocity",  &NodeInput::design_velocity)
         .def_readwrite("tank_area",        &NodeInput::tank_area)
+        .def_readwrite("overflow_elevation", &NodeInput::overflow_elevation)
         // Hydropneumatic tank fields
         .def_readwrite("gas_volume",       &NodeInput::gas_volume)
         .def_readwrite("tank_volume",      &NodeInput::tank_volume)
@@ -445,6 +467,10 @@ PYBIND11_MODULE(_rthym_moc, m) {
         // CheckValve closure dynamics & orientation-free device topology (F5)
         .def_readwrite("closure_time",     &NodeInput::closure_time)
         .def_readwrite("flipped",          &NodeInput::flipped)
+        .def_readwrite("check_valve_type", &NodeInput::check_valve_type)
+        .def_readwrite("check_valve_thorley_coeff", &NodeInput::check_valve_thorley_coeff)
+        .def_readwrite("check_valve_thorley_exp",   &NodeInput::check_valve_thorley_exp)
+        .def_readwrite("check_valve_thorley_curve", &NodeInput::check_valve_thorley_curve)
         .def_readwrite("upstream_pipe",    &NodeInput::upstream_pipe);
 
     py::enum_<FrictionFormula>(m, "FrictionFormula")
@@ -678,6 +704,26 @@ PYBIND11_MODULE(_rthym_moc, m) {
             "Select warn vs error when distortion exceeds set_max_wave_speed_distortion().")
         .def("get_grid_distortion_warning", &MOCSolver::get_grid_distortion_warning,
             "Return the warning message from the last run() or get_grid_report(), or empty if none.")
+        .def("get_standpipe_warnings", &MOCSolver::get_standpipe_warnings,
+            "Return any standpipe drain/overflow warnings recorded during the last run().")
+        .def("get_steady_head_warnings", &MOCSolver::get_steady_head_warnings,
+            "Return any steady-state head-consistency warnings (> 0.5 ft residual) from initGrid().")
+        .def("get_standpipe_level", &MOCSolver::get_standpipe_level,
+            py::arg("id"),
+            "Return the current free-surface elevation (ft HGL) of a Standpipe node.")
+        .def("set_site_elevation", &MOCSolver::set_site_elevation,
+            py::arg("elev_ft"),
+            "Set site elevation (ft above sea level) to compute barometric atmospheric head (F13).")
+        .def("get_site_elevation", &MOCSolver::get_site_elevation,
+            "Return configured site elevation in feet.")
+        .def("get_atmospheric_head_ft", &MOCSolver::get_atmospheric_head_ft,
+            "Return barometric atmospheric pressure head (ft of water) at configured site elevation.")
+        .def("get_pipe_friction_factor", &MOCSolver::get_pipe_friction_factor,
+            py::arg("pipe_id"),
+            "Return the active Darcy-Weisbach friction factor f for a pipe.")
+        .def("get_pipe_vb_b_star", &MOCSolver::get_pipe_vb_b_star,
+            py::arg("pipe_id"),
+            "Return the active Vardy-Brown kernel decay parameter B* for a pipe.")
         .def("get_grid_report",
             [](MOCSolver& self, double dt) {
                 return grid_report_to_dict(self.get_grid_report(dt));
@@ -923,6 +969,22 @@ PYBIND11_MODULE(_rthym_moc, m) {
                   "node_cavity_collapse_flag" : dict[node_id] → numpy.ndarray (num_steps,)  0/1 this step
                   "node_cavity_collapse_count" : dict[node_id] → numpy.ndarray (num_steps,)  cumulative count
             )pbdoc");
+
+    m.def("evaluate_valve_tau", &MOCSolver::evaluate_valve_tau,
+          py::arg("node"), py::arg("setting_pct"),
+          "Evaluate dimensionless effective discharge opening tau in [0, 1] from stroke %.");
+
+    m.def("evaluate_check_valve_vr", &MOCSolver::evaluate_check_valve_vr,
+          py::arg("node"), py::arg("decel_fps2"),
+          "Evaluate Thorley reverse closure velocity V_R (ft/s) from liquid deceleration |dV/dt| (ft/s^2).");
+
+    m.def("atmospheric_head_ft_at_elevation", &MOCSolver::atmospheric_head_ft_at_elevation,
+          py::arg("elev_ft"),
+          "Return barometric atmospheric head (ft of water) at site elevation elev_ft.");
+
+    m.def("vapor_pressure_psig_at_elevation", &MOCSolver::vapor_pressure_psig_at_elevation,
+          py::arg("elev_ft"), py::arg("temp_f") = 68.0,
+          "Return water vapor gauge pressure (psig) at site elevation elev_ft and water temperature temp_f.");
 
     // ── Module-level convenience constants ────────────────────────────────
     m.attr("G_FT_S2")          = G_FT_S2;

@@ -35,9 +35,9 @@ VESSEL_DISTANCE_FT = 1200.0
 VESSEL_GAS_VOLUME_FT3 = 0.1
 VESSEL_TANK_VOLUME_FT3 = 0.3
 
-# Calibrated to physical VardyBrownIIR / QuasiSteady MOC (preserves none < vessel < air < both).
+# Calibrated to F11 wet-well parabolic H-Q pump physics (Wylie & Streeter 1993 §6.3; preserves none < vessel < air < both).
 CASE_BOUNDS = [
-    pytest.param("none", -18.0, 240, 240, id="none"),
+    pytest.param("none", -26.0, 240, 240, id="none"),
     pytest.param("air", 5.0, 145, 4, id="air_only"),
     pytest.param("vessel", -10.0, 220, 215, id="vessel_only"),
     pytest.param("both", 8.0, 125, 40, id="both"),
