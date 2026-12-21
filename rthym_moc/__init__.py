@@ -52,6 +52,8 @@ from ._rthym_moc import (
     NodeInput,
     PipeInput,
     TransientFrictionModel,
+    ValveCurve,
+    evaluate_valve_tau,
 )
 from ._rthym_moc import (
     MOCSolver as _RawMOCSolver,
@@ -247,8 +249,10 @@ __all__ = [
     "PipeNetwork",
     "SplitPipeAtChainageResult",
     "TransientFrictionModel",
+    "ValveCurve",
     "__version__",
     "area_ft2_to_m2",
+    "evaluate_valve_tau",
     "area_m2_to_ft2",
     "attach_air_valve_at_chainage",
     "attach_air_valve_at_survey_high_point",

@@ -162,6 +162,14 @@ emscripten::val get_packed_step_snapshot_view(const MOCSolver& solver) {
 }
 
 EMSCRIPTEN_BINDINGS(rthym_moc) {
+    enum_<ValveCurve>("ValveCurve")
+        .value("Linear", ValveCurve::Linear)
+        .value("Gate", ValveCurve::Gate)
+        .value("Butterfly", ValveCurve::Butterfly)
+        .value("Globe", ValveCurve::Globe)
+        .value("PowerLaw", ValveCurve::PowerLaw)
+        .value("Custom", ValveCurve::Custom);
+
     class_<NodeInput>("NodeInput")
         .constructor<>()
         .property("id", &NodeInput::id)
@@ -185,6 +193,8 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("design_head", &NodeInput::design_head)
         .property("design_flow", &NodeInput::design_flow)
         .property("k_open", &NodeInput::k_open)
+        .property("valve_curve", &NodeInput::valve_curve)
+        .property("valve_curve_exponent", &NodeInput::valve_curve_exponent)
         .property("set_head", &NodeInput::set_head)
         .property("opening_time", &NodeInput::opening_time)
         .property("closing_time", &NodeInput::closing_time)

@@ -55,6 +55,15 @@ class GridReportDict(TypedDict, total=False):
     distortion_limit_exceeded: bool
 
 
+class ValveCurve:
+    Linear: ValveCurve
+    Gate: ValveCurve
+    Butterfly: ValveCurve
+    Globe: ValveCurve
+    PowerLaw: ValveCurve
+    Custom: ValveCurve
+
+
 class NodeInput:
     id: str
     type: str
@@ -71,6 +80,9 @@ class NodeInput:
     design_flow: float
     pump_curve: list[tuple[float, float]]
     k_open: float
+    valve_curve: ValveCurve
+    valve_curve_exponent: float
+    valve_tau_curve: list[tuple[float, float]]
     set_head: float
     opening_time: float
     closing_time: float
@@ -226,6 +238,9 @@ class MOCSolver:
         enable_interior_dvcm: bool = False,
         friction_model: TransientFrictionModel | None = None,
     ) -> SimResultsDict: ...
+
+
+def evaluate_valve_tau(node: NodeInput, setting_pct: float) -> float: ...
 
 
 G_FT_S2: float

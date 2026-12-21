@@ -601,7 +601,16 @@ void MOCSolver::initGrid() {
     for (int i = 0; i < static_cast<int>(node_inputs_.size()); ++i) {
         NodeState ns;
         ns.input = node_inputs_[i];
-        if (ns.input.diameter <= 0.0) {
+        const bool is_pipe_sized_device =
+            ns.input.type == NodeType::Valve || ns.input.type == NodeType::PRV ||
+            ns.input.type == NodeType::PSV || ns.input.type == NodeType::PBV;
+        if (ns.input.diameter == 0.0) {
+            // Unspecified diameter: non-pipe-sized devices default to 8.0 in;
+            // pipe-sized valves/turbines inherit connected pipe diameter in resolveDevicePorts() (F9).
+            if (!is_pipe_sized_device) {
+                ns.input.diameter = 8.0;
+            }
+        } else if (ns.input.diameter < 0.0) {
             ns.input.diameter = 1e-2;
         }
         if (ns.input.air_release_diameter <= 0.0) {
@@ -1069,6 +1078,71 @@ void MOCSolver::initGrid() {
     bndry_.resize(num_pipes);
 }
 
+double MOCSolver::evaluate_valve_tau(const NodeInput& n, double setting_pct) {
+    const double s = std::clamp(setting_pct / 100.0, 0.0, 1.0);
+    if (s <= 0.0) return 0.0;
+    if (s >= 1.0) return 1.0;
+
+    auto interp_decile = [](const double (&tbl)[11], double s_norm) -> double {
+        const double u = s_norm * 10.0;
+        const int idx = std::min(9, static_cast<int>(std::floor(u)));
+        const double frac = u - static_cast<double>(idx);
+        return tbl[idx] + frac * (tbl[idx + 1] - tbl[idx]);
+    };
+
+    switch (n.valve_curve) {
+        case ValveCurve::Linear:
+            return s;
+        case ValveCurve::Gate: {
+            // Circular-port wedge gate valve (Wylie & Streeter / Chaudhry):
+            // high flow persistence through mid-stroke, steep cutoff in final 20% of travel.
+            static constexpr double kGateTau[11] = {
+                0.000, 0.180, 0.340, 0.480, 0.600, 0.700, 0.785, 0.855, 0.915, 0.965, 1.000
+            };
+            return interp_decile(kGateTau, s);
+        }
+        case ValveCurve::Butterfly: {
+            // 0-90 deg butterfly disc (AWWA C504 / Chaudhry): tau(45 deg) ~ 0.305.
+            static constexpr double kButterflyTau[11] = {
+                0.000, 0.018, 0.055, 0.115, 0.195, 0.305, 0.440, 0.600, 0.765, 0.905, 1.000
+            };
+            return interp_decile(kButterflyTau, s);
+        }
+        case ValveCurve::Globe: {
+            // Standard globe throttling valve: intermediate concave characteristic.
+            static constexpr double kGlobeTau[11] = {
+                0.000, 0.140, 0.275, 0.400, 0.515, 0.620, 0.715, 0.800, 0.875, 0.945, 1.000
+            };
+            return interp_decile(kGlobeTau, s);
+        }
+        case ValveCurve::PowerLaw: {
+            const double em = (n.valve_curve_exponent > 0.0) ? n.valve_curve_exponent : 1.0;
+            return std::clamp(std::pow(s, em), 0.0, 1.0);
+        }
+        case ValveCurve::Custom: {
+            if (n.valve_tau_curve.empty()) return s;
+            std::vector<std::pair<double, double>> pts = n.valve_tau_curve;
+            std::sort(pts.begin(), pts.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            const double pct = s * 100.0;
+            if (pct <= pts.front().first) return std::clamp(pts.front().second, 0.0, 1.0);
+            if (pct >= pts.back().first)  return std::clamp(pts.back().second, 0.0, 1.0);
+            for (std::size_t i = 0; i + 1 < pts.size(); ++i) {
+                const double x0 = pts[i].first;
+                const double x1 = pts[i + 1].first;
+                if (pct >= x0 && pct <= x1) {
+                    const double span = x1 - x0;
+                    const double w = (span > 1e-12) ? ((pct - x0) / span) : 0.0;
+                    const double y = pts[i].second + w * (pts[i + 1].second - pts[i].second);
+                    return std::clamp(y, 0.0, 1.0);
+                }
+            }
+            return s;
+        }
+    }
+    return s;
+}
+
 void MOCSolver::resolveDevicePorts() {
     auto is_inline_device = [](NodeType t) {
         return t == NodeType::CheckValve || t == NodeType::PRV ||
@@ -1089,8 +1163,22 @@ void MOCSolver::resolveDevicePorts() {
         const std::size_t total = ports.size();
         if (total == 0) {
             // Isolated node (skip cleanly if unused in a partial network)
+            if (ns.input.diameter <= 0.0) ns.input.diameter = 8.0;
             continue;
         }
+
+        auto assign_default_pipe_diameter = [&]() {
+            if (ns.input.diameter > 0.0) return;
+            double d_in = 0.0;
+            if (ns.up_port.pipe_idx >= 0 && pipe_inputs_[ns.up_port.pipe_idx].diameter > 0.0) {
+                d_in = pipe_inputs_[ns.up_port.pipe_idx].diameter;
+            } else if (ns.dn_port.pipe_idx >= 0 && pipe_inputs_[ns.dn_port.pipe_idx].diameter > 0.0) {
+                d_in = pipe_inputs_[ns.dn_port.pipe_idx].diameter;
+            } else {
+                d_in = 8.0;
+            }
+            ns.input.diameter = std::max(d_in, 1e-2);
+        };
 
         if (total == 2) {
             if (!n.upstream_pipe.empty()) {
@@ -1146,6 +1234,7 @@ void MOCSolver::resolveDevicePorts() {
                     );
                 }
             }
+            assign_default_pipe_diameter();
         } else if (total == 1 && (n.type == NodeType::Valve || n.type == NodeType::Turbine)) {
             if (!n.upstream_pipe.empty() &&
                 pipe_inputs_[ports[0].pipe_idx].id != n.upstream_pipe) {
@@ -1157,13 +1246,14 @@ void MOCSolver::resolveDevicePorts() {
             ns.up_port = ports[0];
             ns.dn_port = DevicePort{-1, false};
             ns.has_resolved_ports = true;
+            assign_default_pipe_diameter();
 
             const auto& ps = pipes_[ns.up_port.pipe_idx];
             const double H_in0 = ns.up_port.is_pipe_end ? ps.H.back() : ps.H.front();
             const double v_into = ns.up_port.is_pipe_end ? ps.V.back() : -ps.V.front();
             const double Q0_cfs = std::abs(v_into) * ps.area;
             const double H_out = n.elevation + std::max(0.0, n.tailwater_depth);
-            const double tau0 = std::clamp(n.current_setting / 100.0, 1e-6, 1.0);
+            const double tau0 = std::clamp(evaluate_valve_tau(n, n.current_setting), 1e-6, 1.0);
             const double diam_ft = std::max(n.diameter, 1e-2) / 12.0;
             const double A_v = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
 
@@ -2229,8 +2319,8 @@ void MOCSolver::stepMOC() {
                 const double C_eq = C_up - C_dn;
 
                 if (n.current_setting < 99.9) {
-                    const double setting = std::max(1e-6, n.current_setting);
-                    const double K = std::pow(100.0 / setting, 2.0) - 1.0;
+                    const double tau_eff = std::max(1e-8, evaluate_valve_tau(n, n.current_setting));
+                    const double K = (1.0 / (tau_eff * tau_eff)) - 1.0;
                     const double diam_ft = n.diameter / 12.0;
                     const double A_v     = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
                     const double K_eq    = K / (2.0 * g * A_v * A_v);
@@ -2357,16 +2447,16 @@ void MOCSolver::stepMOC() {
         // Combined with C± gives a quadratic in Q.
         case NodeType::Valve:
         case NodeType::Turbine: {
-            const double setting = std::max(1e-6, n.current_setting);
+            const double tau_eff = std::max(1e-8, evaluate_valve_tau(n, n.current_setting));
 
             double K; // dimensionless loss coefficient
             if (n.type == NodeType::Valve && !(n.design_head > 0.0 && n.design_flow > 0.0)) {
-                // Residual fully-open loss: K = k_open / (setting/100)^2 when k_open > 0;
-                // else legacy K = (100/setting)^2 - 1 (zero loss at 100% open).
+                // Residual fully-open loss: K = k_open / tau^2 when k_open > 0;
+                // else legacy K = (1 / tau^2) - 1 (zero loss at 100% open).
                 if (n.k_open > 0.0) {
-                    K = n.k_open / std::pow(setting / 100.0, 2.0);
+                    K = n.k_open / (tau_eff * tau_eff);
                 } else {
-                    K = std::pow(100.0 / setting, 2.0) - 1.0;
+                    K = (1.0 / (tau_eff * tau_eff)) - 1.0;
                 }
             } else {
                 // Turbine or Valve with design curve modeled as variable-K orifice from design point.
@@ -2376,7 +2466,7 @@ void MOCSolver::stepMOC() {
                     : (n.design_flow * GPM_TO_CFS / std::max(A_t, 1e-9));
                 const double K_base = (n.design_head * 2.0 * g)
                                     / std::pow(std::max(V_d, 0.001), 2.0);
-                K = K_base / std::pow(setting / 100.0, 2.0);
+                K = K_base / (tau_eff * tau_eff);
             }
 
             const double diam_ft = n.diameter / 12.0;
@@ -2428,7 +2518,7 @@ void MOCSolver::stepMOC() {
                 const double C_up = port_C(pUp);
                 const double Bc = port_Bc(pUp);
                 const double H_out = n.elevation + std::max(0.0, n.tailwater_depth);
-                const double tau = std::clamp(n.current_setting / 100.0, 0.0, 1.0);
+                const double tau = std::clamp(evaluate_valve_tau(n, n.current_setting), 0.0, 1.0);
 
                 double Q = 0.0;
                 double H_up = C_up;

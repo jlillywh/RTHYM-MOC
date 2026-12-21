@@ -73,6 +73,15 @@ enum class CavityRegime {
 NodeType parseNodeType(const std::string& s);
 std::string nodeTypeToStr(NodeType t);
 
+enum class ValveCurve {
+    Linear    = 0, // tau(s) = s  (linear effective opening; backward-compatible default)
+    Gate      = 1, // Circular-port wedge gate valve (cuts most flow in last 10-20% of stroke)
+    Butterfly = 2, // 0-90 deg butterfly disc (AWWA C504 / Chaudhry characteristic)
+    Globe     = 3, // Globe throttling plug valve (concave quick-opening/linear characteristic)
+    PowerLaw  = 4, // Wylie & Streeter tau(s) = (s/100)^(valve_curve_exponent)
+    Custom    = 5, // Piecewise-linear interpolation on valve_tau_curve [(stroke_pct, tau), ...]
+};
+
 // ── User-facing input structs ────────────────────────────────────────────────
 
 struct NodeInput {
@@ -105,8 +114,11 @@ struct NodeInput {
 
     // Valve / Turbine / SurgeReliefValve fields
     double  current_setting     = 100.0; // % open (100 = fully open)
-    double  diameter            = 8.0;   // inches (valve orifice / turbine runner)
+    double  diameter            = 0.0;   // inches; 0 = auto (connected pipe diameter for Valve/PRV/PSV/PBV, 8.0 for Tank/AirValve/SRV/Turbine)
     double  k_open              = 0.0;   // residual fully-open loss K (Valve; 0 = legacy zero loss at 100%)
+    ValveCurve valve_curve      = ValveCurve::Linear; // stroke % -> effective discharge opening tau(s) (F9)
+    double  valve_curve_exponent = 1.0;  // PowerLaw exponent Em in tau = (s/100)^Em (e.g. 1.5 for Wylie & Streeter)
+    std::vector<std::pair<double, double>> valve_tau_curve; // Custom (stroke_pct in [0,100], tau in [0,1])
     double  set_head            = 0.0;   // ft HGL trigger setpoint for SurgeReliefValve (0 = legacy fallback to head)
     double  opening_time        = 0.02;  // s, SRV full-stroke opening time (smooth proportional ramp)
     double  closing_time        = 0.20;  // s, SRV full-stroke closing time (smooth proportional ramp)
@@ -520,6 +532,9 @@ public:
     GridReport current_grid_report() const { return buildGridReport(); }
 
     StepSnapshot capture_step_snapshot() const;
+
+    // Evaluate dimensionless effective discharge opening tau in [0, 1] from stroke % (F9).
+    static double evaluate_valve_tau(const NodeInput& n, double setting_pct);
 
 private:
     // User inputs (persistent across run() calls)

@@ -333,6 +333,15 @@ PYBIND11_MODULE(_rthym_moc, m) {
           Time             : s
     )pbdoc";
 
+    py::enum_<ValveCurve>(m, "ValveCurve")
+        .value("Linear",    ValveCurve::Linear)
+        .value("Gate",      ValveCurve::Gate)
+        .value("Butterfly", ValveCurve::Butterfly)
+        .value("Globe",     ValveCurve::Globe)
+        .value("PowerLaw",  ValveCurve::PowerLaw)
+        .value("Custom",    ValveCurve::Custom)
+        .export_values();
+
     // ── NodeInput ──────────────────────────────────────────────────────────
     py::class_<NodeInput>(m, "NodeInput",
         R"pbdoc(
@@ -427,6 +436,9 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("design_flow",      &NodeInput::design_flow)
         .def_readwrite("pump_curve",       &NodeInput::pump_curve)
         .def_readwrite("k_open",           &NodeInput::k_open)
+        .def_readwrite("valve_curve",      &NodeInput::valve_curve)
+        .def_readwrite("valve_curve_exponent", &NodeInput::valve_curve_exponent)
+        .def_readwrite("valve_tau_curve",  &NodeInput::valve_tau_curve)
         .def_readwrite("set_head",         &NodeInput::set_head)
         .def_readwrite("opening_time",     &NodeInput::opening_time)
         .def_readwrite("closing_time",     &NodeInput::closing_time)
@@ -923,6 +935,10 @@ PYBIND11_MODULE(_rthym_moc, m) {
                   "node_cavity_collapse_flag" : dict[node_id] → numpy.ndarray (num_steps,)  0/1 this step
                   "node_cavity_collapse_count" : dict[node_id] → numpy.ndarray (num_steps,)  cumulative count
             )pbdoc");
+
+    m.def("evaluate_valve_tau", &MOCSolver::evaluate_valve_tau,
+          py::arg("node"), py::arg("setting_pct"),
+          "Evaluate dimensionless effective discharge opening tau in [0, 1] from stroke %.");
 
     // ── Module-level convenience constants ────────────────────────────────
     m.attr("G_FT_S2")          = G_FT_S2;
