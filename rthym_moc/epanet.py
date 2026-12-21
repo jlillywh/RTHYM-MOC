@@ -64,7 +64,14 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from . import MOCSolver
 
-from ._rthym_moc import PSI_TO_FT, NodeInput, PipeInput
+from ._rthym_moc import (
+    PSI_TO_FT,
+    PSI_TO_FT_EXACT,
+    ControlRuleInput,
+    ControlType,
+    NodeInput,
+    PipeInput,
+)
 from .units import (
     area_m2_to_ft2,
     diameter_mm_to_in,
@@ -555,6 +562,245 @@ def _apply_pattern_demands(
         jn.demand = base * mult
 
 
+def _control_token_to_pct(token: str, *, is_pump: bool) -> float | None:
+    """Convert an EPANET control status/setting token to a 0-100% solver target."""
+    tok = token.upper()
+    if tok == "OPEN":
+        return 100.0
+    if tok == "CLOSED":
+        return 0.0
+    try:
+        val = float(token)
+    except ValueError:
+        return None
+    if val < 0.0:
+        return None
+    if is_pump and val <= 2.0:
+        return min(100.0, val * 100.0)
+    return min(100.0, val)
+
+
+def _parse_link_setting_controls(sec: dict) -> list[tuple[str, str, float]]:
+    """Parse EPANET ``[CONTROLS]`` shorthand and numeric SETTING AT TIME rows.
+
+    Supports both EPANET 2.2 shorthand ``LINK <id> <OPEN|CLOSED|num> AT TIME <h>``
+    and explicit ``LINK <id> SETTING <num> AT TIME <h>``.
+    """
+    events: list[tuple[str, str, float]] = []
+    for row in sec.get("CONTROLS", []):
+        if len(row) < 6 or row[0].upper() != "LINK":
+            continue
+        if len(row) >= 7 and row[2].upper() == "SETTING":
+            val_tok, at_tok, time_tok, t_raw = row[3], row[4], row[5], row[6]
+        elif row[2].upper() != "STATUS":
+            val_tok, at_tok, time_tok, t_raw = row[2], row[3], row[4], row[5]
+        else:
+            continue
+        if at_tok.upper() != "AT" or time_tok.upper() != "TIME":
+            continue
+        if _control_token_to_pct(val_tok, is_pump=False) is None:
+            continue
+        try:
+            time_s = float(t_raw) * 3600.0
+        except ValueError:
+            continue
+        events.append((row[1], val_tok.upper(), time_s))
+    return events
+
+
+def _parse_node_threshold_controls(
+    sec: dict,
+) -> list[tuple[str, str, str, str, float]]:
+    """Parse EPANET ``[CONTROLS]`` ``LINK <id> [STATUS|SETTING] <val> IF NODE <nid> ABOVE|BELOW <x>``."""
+    parsed: list[tuple[str, str, str, str, float]] = []
+    for row in sec.get("CONTROLS", []):
+        if len(row) < 8 or row[0].upper() != "LINK":
+            continue
+        if len(row) >= 9 and row[2].upper() in ("STATUS", "SETTING"):
+            val_tok, if_tok, obj_tok, nid, cmp_tok, thr_tok = row[3:9]
+        else:
+            val_tok, if_tok, obj_tok, nid, cmp_tok, thr_tok = row[2:8]
+        if if_tok.upper() != "IF" or obj_tok.upper() != "NODE":
+            continue
+        comp = cmp_tok.upper()
+        if comp not in ("ABOVE", "BELOW"):
+            continue
+        if _control_token_to_pct(val_tok, is_pump=False) is None:
+            continue
+        try:
+            thr_val = float(thr_tok)
+        except ValueError:
+            continue
+        parsed.append((row[1], val_tok.upper(), nid, comp, thr_val))
+    return parsed
+
+
+def _parse_simple_rules(
+    sec: dict,
+) -> tuple[list[tuple[str, str, str, str, str, str, float]], int]:
+    """Parse simple single-clause EPANET ``[RULES]`` blocks.
+
+    Supported form::
+
+        RULE <name>
+        IF NODE|TANK|JUNCTION <nid> LEVEL|PRESSURE|HEAD ABOVE|BELOW <val>
+        THEN PUMP|VALVE|LINK <lid> STATUS|SETTING IS <OPEN|CLOSED|num>
+
+    Returns ``(parsed_rules, unsupported_count)``.
+    """
+    rows = sec.get("RULES", [])
+    if not rows:
+        return [], 0
+
+    blocks: list[tuple[str, list[list[str]]]] = []
+    unsupported = 0
+    for row in rows:
+        if row[0].upper() == "RULE" and len(row) >= 2:
+            blocks.append((row[1], []))
+        elif blocks:
+            blocks[-1][1].append(row)
+        else:
+            unsupported += 1
+
+    parsed: list[tuple[str, str, str, str, str, str, float]] = []
+    for rule_name, body in blocks:
+        if len(body) != 2:
+            unsupported += 1
+            continue
+        if_row, then_row = body
+        if (
+            len(if_row) != 6
+            or if_row[0].upper() != "IF"
+            or if_row[1].upper() not in ("NODE", "TANK", "JUNCTION")
+            or if_row[3].upper() not in ("LEVEL", "PRESSURE", "HEAD")
+            or if_row[4].upper() not in ("ABOVE", "BELOW")
+        ):
+            unsupported += 1
+            continue
+        if (
+            len(then_row) != 6
+            or then_row[0].upper() != "THEN"
+            or then_row[1].upper() not in ("PUMP", "VALVE", "LINK")
+            or then_row[3].upper() not in ("STATUS", "SETTING")
+            or then_row[4].upper() != "IS"
+        ):
+            unsupported += 1
+            continue
+        val_tok = then_row[5].upper()
+        if _control_token_to_pct(val_tok, is_pump=False) is None:
+            unsupported += 1
+            continue
+        try:
+            thr_val = float(if_row[5])
+        except ValueError:
+            unsupported += 1
+            continue
+        parsed.append(
+            (
+                rule_name,
+                then_row[2],
+                val_tok,
+                if_row[2],
+                if_row[3].upper(),
+                if_row[4].upper(),
+                thr_val,
+            )
+        )
+    return parsed, unsupported
+
+
+def _attach_control_rules(
+    solver: MOCSolver,
+    raw_rules: list[tuple[str, str, str, str, str, str, float]],
+    nodes: dict[str, NodeInput],
+    pump_link_ids: list[str],
+    valve_link_ids: list[str],
+    units: str,
+) -> None:
+    """Register threshold or paired deadband :class:`ControlRuleInput` entries."""
+    lf = _LEN_TO_FT[units]
+    is_si = units in _SI_UNITS
+
+    grouped: dict[
+        tuple[str, str, str],
+        list[tuple[str, str, float, float]],
+    ] = {}
+
+    for rule_id, lid, val_tok, nid, qty, comp, raw_val in raw_rules:
+        is_pump = lid in pump_link_ids
+        is_valve = lid in valve_link_ids
+        if (not is_pump and not is_valve) or nid not in nodes:
+            continue
+        target_pct = _control_token_to_pct(val_tok, is_pump=is_pump)
+        assert target_pct is not None
+        ctrl_id = f"_PUMP_{lid}" if is_pump else f"_VALVE_{lid}"
+        mon_node = nodes[nid]
+
+        if qty == "HEAD":
+            mon_qty = "head"
+            thr_us = raw_val * lf
+        elif qty == "LEVEL" or (qty == "AUTO" and mon_node.type == "Tank"):
+            mon_qty = "head"
+            thr_us = mon_node.elevation + raw_val * lf
+        else:
+            mon_qty = "pressure"
+            thr_us = (raw_val * lf / PSI_TO_FT_EXACT) if is_si else raw_val
+
+        grouped.setdefault((ctrl_id, nid, mon_qty), []).append(
+            (rule_id, comp, thr_us, target_pct)
+        )
+
+    for (ctrl_id, nid, mon_qty), entries in grouped.items():
+        if len(entries) == 2:
+            below = [e for e in entries if e[1] == "BELOW"]
+            above = [e for e in entries if e[1] == "ABOVE"]
+            if len(below) == 1 and len(above) == 1 and below[0][2] < above[0][2]:
+                lo_id, _, lo_thr, lo_tgt = below[0]
+                hi_id, _, hi_thr, hi_tgt = above[0]
+                if lo_tgt > 0.0 and hi_tgt == 0.0:
+                    cr = ControlRuleInput()
+                    cr.id = f"{lo_id}_{hi_id}"
+                    cr.type = ControlType.Deadband
+                    cr.monitored_node = nid
+                    cr.controlled_node = ctrl_id
+                    cr.monitored_quantity = mon_qty
+                    cr.threshold = lo_thr
+                    cr.deadband = hi_thr - lo_thr
+                    cr.target = lo_tgt
+                    cr.action = "fill"
+                    solver.add_control_rule(cr)
+                    continue
+                if hi_tgt > 0.0 and lo_tgt == 0.0:
+                    cr = ControlRuleInput()
+                    cr.id = f"{lo_id}_{hi_id}"
+                    cr.type = ControlType.Deadband
+                    cr.monitored_node = nid
+                    cr.controlled_node = ctrl_id
+                    cr.monitored_quantity = mon_qty
+                    cr.threshold = lo_thr
+                    cr.deadband = hi_thr - lo_thr
+                    cr.target = hi_tgt
+                    cr.action = "drain"
+                    solver.add_control_rule(cr)
+                    continue
+
+        for rule_id, comp, thr_us, target_pct in entries:
+            cr = ControlRuleInput()
+            cr.id = rule_id
+            cr.type = ControlType.Threshold
+            cr.monitored_node = nid
+            cr.controlled_node = ctrl_id
+            cr.monitored_quantity = mon_qty
+            cr.threshold = thr_us
+            if target_pct > 0.0:
+                cr.condition = "gt" if comp == "ABOVE" else "lt"
+                cr.target = target_pct
+            else:
+                cr.condition = "lt" if comp == "ABOVE" else "gt"
+                cr.target = 100.0
+            solver.add_control_rule(cr)
+
+
 def _attach_import_schedules(
     solver: MOCSolver,
     sec: dict,
@@ -565,8 +811,11 @@ def _attach_import_schedules(
     valve_link_ids: list[str],
     pump_initial_speed: dict[str, float],
     valve_initial_setting: dict[str, float],
+    *,
+    nodes: dict[str, NodeInput] | None = None,
+    units: str = "GPM",
 ) -> None:
-    """Register demand / pump / valve schedules derived from the INP file."""
+    """Register demand / pump / valve schedules and threshold rules derived from the INP file."""
     dt_pat_s = _pattern_timestep_seconds(sec)
 
     for jid, base in base_demands.items():
@@ -579,15 +828,18 @@ def _attach_import_schedules(
         ]
         solver.set_demand_schedule(jid, sched)
 
-    controls = _parse_link_controls(sec)
+    controls = _parse_link_controls(sec) + _parse_link_setting_controls(sec)
     pump_events: dict[str, list[tuple[float, float]]] = {}
     valve_events: dict[str, list[tuple[float, float]]] = {}
 
-    for lid, status, time_s in controls:
-        pct = 100.0 if status == "OPEN" else 0.0
+    for lid, tok, time_s in controls:
         if lid in pump_link_ids:
+            pct = _control_token_to_pct(tok, is_pump=True)
+            assert pct is not None
             pump_events.setdefault(lid, []).append((time_s, pct))
         elif lid in valve_link_ids:
+            pct = _control_token_to_pct(tok, is_pump=False)
+            assert pct is not None
             valve_events.setdefault(lid, []).append((time_s, pct))
 
     for lid in pump_link_ids:
@@ -602,9 +854,23 @@ def _attach_import_schedules(
             init = valve_initial_setting.get(lid, 100.0)
             solver.set_valve_schedule(f"_VALVE_{lid}", _build_step_schedule(init, events))
 
-    if sec.get("RULES"):
+    threshold_controls = _parse_node_threshold_controls(sec)
+    simple_rules, unsupported_rules = _parse_simple_rules(sec)
+    if nodes is not None:
+        raw_rules: list[tuple[str, str, str, str, str, str, float]] = [
+            (f"ctrl_{i}", lid, tok, nid, "AUTO", comp, val)
+            for i, (lid, tok, nid, comp, val) in enumerate(threshold_controls)
+        ]
+        raw_rules.extend(simple_rules)
+        if raw_rules:
+            _attach_control_rules(
+                solver, raw_rules, nodes, pump_link_ids, valve_link_ids, units
+            )
+
+    if unsupported_rules > 0:
         warnings.warn(
-            "[RULES] are not imported; use rthym_moc control rules or explicit schedules.",
+            f"{unsupported_rules} [RULES] block(s) use unsupported syntax and were not imported; "
+            "use rthym_moc control rules or explicit schedules.",
             UserWarning,
             stacklevel=2,
         )
@@ -1156,6 +1422,8 @@ def load_inp(
         valve_link_ids,
         pump_initial_speed,
         valve_initial_setting,
+        nodes=nodes,
+        units=units,
     )
 
     non_link_controls = [
@@ -1165,7 +1433,7 @@ def load_inp(
     if non_link_controls:
         warnings.warn(
             f"{len(non_link_controls)} [CONTROLS] row(s) use unsupported object types "
-            "(only LINK STATUS OPEN/CLOSED AT TIME is imported).",
+            "(only LINK AT TIME and LINK IF NODE ABOVE/BELOW controls are imported).",
             UserWarning,
             stacklevel=2,
         )

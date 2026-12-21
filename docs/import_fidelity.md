@@ -10,7 +10,9 @@ Roadmap item **4 — Industry-ready import fidelity**: what `rthym_moc.load_inp(
 | `[DEMANDS]` | Added to junction base demand; optional pattern ID |
 | `[PATTERNS]` | Index 0 sets initial demand; 2+ points → `set_demand_schedule()` on the junction |
 | `[TIMES]` `Pattern Timestep` | Step size for pattern schedules (EPANET **hours**, converted to **seconds** ×3600) |
-| `[CONTROLS]` `LINK … STATUS OPEN\|CLOSED AT TIME …` | → `set_pump_schedule("_PUMP_<id>")` or `set_valve_schedule("_VALVE_<id>")` |
+| `[CONTROLS]` `LINK … [STATUS\|SETTING] OPEN\|CLOSED\|<num> AT TIME …` | → `set_pump_schedule("_PUMP_<id>")` or `set_valve_schedule("_VALVE_<id>")` (pump speed multiplier converted to `%`) |
+| `[CONTROLS]` `LINK … [STATUS\|SETTING] OPEN\|CLOSED\|<num> IF NODE <nid> ABOVE\|BELOW <val>` | → `add_control_rule()` (`ControlType.Threshold`, or paired `BELOW`+`ABOVE` hysteresis → `ControlType.Deadband`) |
+| `[RULES]` single-clause `RULE … / IF NODE\|TANK\|JUNCTION … LEVEL\|PRESSURE\|HEAD ABOVE\|BELOW … / THEN PUMP\|VALVE\|LINK … STATUS\|SETTING IS …` | → `add_control_rule()` (`ControlType.Threshold` / paired `ControlType.Deadband`); unsupported multi-clause rules emit `UserWarning` |
 | `[STATUS]` | Pipe/pump/valve open, closed, CV |
 | wntr steady solve (`use_wntr=True`) | Initial link flows and node heads |
 | Inline pump/valve heads | Prefer wntr head on generated node, else upstream, else downstream junction |
@@ -19,8 +21,8 @@ Roadmap item **4 — Industry-ready import fidelity**: what `rthym_moc.load_inp(
 
 | EPANET input | Workaround |
 |--------------|------------|
-| `[RULES]` | `MOCSolver.add_control_rule()` (Threshold, Deadband, PID, PCV) |
-| `[CONTROLS]` NODE / valve SETTINGS / timing other than `AT TIME` | Build schedules in Python or JS |
+| Multi-clause `[RULES]` (`AND`/`OR`/`ELSE`/`PRIORITY`, `SYSTEM CLOCKTIME`) | `MOCSolver.add_control_rule()` (Threshold, Deadband, PID, PCV) |
+| `[CONTROLS]` `AT CLOCKTIME` / non-`LINK` objects | Build schedules in Python or JS |
 | `[PATTERNS]` on reservoirs/tanks | Not mapped |
 | FCV / GPV valves | Treated as open TCV with warning |
 | Full EPANET rule priority / composite controls | Document and replicate manually |

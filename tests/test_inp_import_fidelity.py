@@ -12,11 +12,16 @@ import numpy as np
 
 from rthym_moc.epanet import (
     _apply_pattern_demands,
+    _attach_control_rules,
     _attach_import_schedules,
     _build_step_schedule,
+    _control_token_to_pct,
     _parse_link_controls,
+    _parse_link_setting_controls,
+    _parse_node_threshold_controls,
     _parse_patterns,
     _parse_rthym_pipe_elevation_profiles,
+    _parse_simple_rules,
     _pattern_timestep_seconds,
 )
 
@@ -268,7 +273,7 @@ P3 J2 R2 200 12 130 0 OPEN
 PU1 R1 J1 HEAD C1
 
 [VALVES]
-V1 J1 J2 12 TCV 100
+V1 J1 J2 12 TCV 0
 
 [CURVES]
 C1 0 80
@@ -509,3 +514,264 @@ HEADLOSS H-W
 
     with pytest.warns(UserWarning, match="unknown \\[PIPES\\] link"):
         m.load_inp(str(inp_path), use_wntr=False, initial_flows={"P1": 0.0, "P2": 0.0})
+
+
+def test_control_token_to_pct_conversions() -> None:
+    assert _control_token_to_pct("OPEN", is_pump=True) == 100.0
+    assert _control_token_to_pct("CLOSED", is_pump=False) == 0.0
+    assert _control_token_to_pct("0.6", is_pump=True) == pytest.approx(60.0)
+    assert _control_token_to_pct("1.5", is_pump=True) == 100.0
+    assert _control_token_to_pct("45", is_pump=False) == pytest.approx(45.0)
+    assert _control_token_to_pct("-5", is_pump=True) is None
+    assert _control_token_to_pct("HALF", is_pump=False) is None
+
+
+def test_parse_link_setting_controls_shorthand_and_numeric() -> None:
+    sec = {
+        "CONTROLS": [
+            ["SHORT"],
+            ["LINK", "PU1", "STATUS", "CLOSED", "AT", "TIME", "0.01"],
+            ["LINK", "PU1", "CLOSED", "AT", "TIME", "0.01"],
+            ["LINK", "PU1", "0.5", "AT", "TIME", "0.02"],
+            ["LINK", "V1", "SETTING", "40", "AT", "TIME", "0.03"],
+            ["LINK", "V2", "SETTING", "40", "AT", "CLOCKTIME", "1"],
+            ["LINK", "V3", "BAD", "AT", "TIME", "0.01"],
+            ["LINK", "V4", "50", "AT", "TIME", "bad"],
+        ]
+    }
+    assert _parse_link_setting_controls(sec) == [
+        ("PU1", "CLOSED", pytest.approx(0.01 * 3600.0)),
+        ("PU1", "0.5", pytest.approx(0.02 * 3600.0)),
+        ("V1", "40", pytest.approx(0.03 * 3600.0)),
+    ]
+
+
+def test_parse_node_threshold_controls_and_invalid_rows() -> None:
+    sec = {
+        "CONTROLS": [
+            ["SHORT"],
+            ["LINK", "PU1", "OPEN", "IF", "NODE", "T1", "BELOW", "10"],
+            ["LINK", "PU1", "STATUS", "CLOSED", "IF", "NODE", "T1", "ABOVE", "20"],
+            ["LINK", "PU1", "SETTING", "0.75", "IF", "NODE", "J1", "BELOW", "30"],
+            ["LINK", "PU1", "OPEN", "AT", "NODE", "T1", "BELOW", "10"],
+            ["LINK", "PU1", "OPEN", "IF", "NODE", "T1", "EQUALS", "10"],
+            ["LINK", "PU1", "BAD", "IF", "NODE", "T1", "BELOW", "10"],
+            ["LINK", "PU1", "OPEN", "IF", "NODE", "T1", "BELOW", "nan_x"],
+        ]
+    }
+    assert _parse_node_threshold_controls(sec) == [
+        ("PU1", "OPEN", "T1", "BELOW", 10.0),
+        ("PU1", "CLOSED", "T1", "ABOVE", 20.0),
+        ("PU1", "0.75", "J1", "BELOW", 30.0),
+    ]
+
+
+def test_parse_simple_rules_supported_and_unsupported() -> None:
+    assert _parse_simple_rules({}) == ([], 0)
+    sec = {
+        "RULES": [
+            ["ORPHAN", "ROW"],
+            ["RULE", "R_OK_1"],
+            ["IF", "TANK", "T1", "LEVEL", "BELOW", "12"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["RULE", "R_OK_2"],
+            ["IF", "JUNCTION", "J1", "PRESSURE", "ABOVE", "60"],
+            ["THEN", "VALVE", "V1", "SETTING", "IS", "25"],
+            ["RULE", "R_MULTI"],
+            ["IF", "TANK", "T1", "LEVEL", "BELOW", "10"],
+            ["AND", "NODE", "J1", "PRESSURE", "BELOW", "40"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["RULE", "R_BAD_IF"],
+            ["IF", "SYSTEM", "CLOCKTIME", "ABOVE", "6"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["RULE", "R_BAD_THEN"],
+            ["IF", "NODE", "J1", "HEAD", "ABOVE", "100"],
+            ["THEN", "PIPE", "P1", "STATUS", "IS", "CLOSED"],
+            ["RULE", "R_BAD_VAL"],
+            ["IF", "NODE", "J1", "HEAD", "ABOVE", "100"],
+            ["THEN", "VALVE", "V1", "STATUS", "IS", "HALF"],
+            ["RULE", "R_BAD_NUM"],
+            ["IF", "NODE", "J1", "HEAD", "ABOVE", "nope"],
+            ["THEN", "VALVE", "V1", "STATUS", "IS", "CLOSED"],
+        ]
+    }
+    parsed, unsupported = _parse_simple_rules(sec)
+    assert parsed == [
+        ("R_OK_1", "PU1", "OPEN", "T1", "LEVEL", "BELOW", 12.0),
+        ("R_OK_2", "V1", "25", "J1", "PRESSURE", "ABOVE", 60.0),
+    ]
+    assert unsupported == 6
+
+
+def test_load_inp_shorthand_and_numeric_setting_schedules(tmp_path: Path) -> None:
+    inp_path = tmp_path / "settings_controls.inp"
+    inp_path.write_text(
+        """[JUNCTIONS]
+J1 0 0
+J2 0 0
+
+[RESERVOIRS]
+R1 120
+R2 80
+
+[PIPES]
+P3 J2 R2 200 12 130 0 OPEN
+
+[PUMPS]
+PU1 R1 J1 HEAD C1
+
+[VALVES]
+V1 J1 J2 12 TCV 0
+
+[CURVES]
+C1 0 80
+
+[CONTROLS]
+LINK PU1 0.5 AT TIME 0.01
+LINK V1 SETTING 40 AT TIME 0.02
+
+[OPTIONS]
+UNITS GPM
+HEADLOSS H-W
+""",
+        encoding="utf-8",
+    )
+    pump_scheds: list[tuple[str, list]] = []
+    valve_scheds: list[tuple[str, list]] = []
+
+    with (
+        mock.patch.object(
+            m.MOCSolver,
+            "set_pump_schedule",
+            lambda self, nid, sched: pump_scheds.append((nid, list(sched))),
+        ),
+        mock.patch.object(
+            m.MOCSolver,
+            "set_valve_schedule",
+            lambda self, nid, sched: valve_scheds.append((nid, list(sched))),
+        ),
+    ):
+        m.load_inp(str(inp_path), use_wntr=False, initial_flows={"P3": 50.0, "PU1": 50.0, "V1": 50.0})
+
+    assert pump_scheds == [("_PUMP_PU1", [(0.0, 100.0), (pytest.approx(36.0), 50.0)])]
+    assert valve_scheds == [("_VALVE_V1", [(0.0, 100.0), (pytest.approx(72.0), 40.0)])]
+
+
+def test_attach_control_rules_deadband_fill_drain_and_si_pressure() -> None:
+    t1 = m.NodeInput()
+    t1.id = "T1"
+    t1.type = "Tank"
+    t1.elevation = 100.0
+    t1.max_level = 30.0
+    j1 = m.NodeInput()
+    j1.id = "J1"
+    j1.type = "Junction"
+    j1.elevation = 0.0
+    nodes = {"T1": t1, "J1": j1}
+
+    added_rules: list[m.ControlRuleInput] = []
+    solver = m.MOCSolver()
+    with mock.patch.object(
+        m.MOCSolver, "add_control_rule", lambda self, cr: added_rules.append(cr)
+    ):
+        _attach_control_rules(
+            solver,
+            [
+                ("r_skip_link", "UNKNOWN", "OPEN", "T1", "LEVEL", "BELOW", 10.0),
+                ("r_skip_node", "PU1", "OPEN", "NO_NODE", "LEVEL", "BELOW", 10.0),
+                ("c_fill_lo", "PU1", "OPEN", "T1", "AUTO", "BELOW", 10.0),
+                ("c_fill_hi", "PU1", "CLOSED", "T1", "AUTO", "ABOVE", 20.0),
+                ("c_drain_hi", "V1", "OPEN", "T1", "LEVEL", "ABOVE", 22.0),
+                ("c_drain_lo", "V1", "CLOSED", "T1", "LEVEL", "BELOW", 8.0),
+                ("c_head", "V2", "OPEN", "J1", "HEAD", "ABOVE", 10.0),
+                ("c_press_si", "PU2", "CLOSED", "J1", "AUTO", "BELOW", 10.0),
+            ],
+            nodes,
+            ["PU1", "PU2"],
+            ["V1", "V2"],
+            "LPS",
+        )
+
+    by_ctrl = {r.controlled_node: r for r in added_rules}
+    fill = by_ctrl["_PUMP_PU1"]
+    assert fill.type == m.ControlType.Deadband
+    assert fill.action == "fill"
+    assert fill.monitored_quantity == "head"
+    assert fill.threshold == pytest.approx(100.0 + 10.0 / 0.3048, rel=1e-4)
+    assert fill.deadband == pytest.approx(10.0 / 0.3048, rel=1e-4)
+
+    drain = by_ctrl["_VALVE_V1"]
+    assert drain.type == m.ControlType.Deadband
+    assert drain.action == "drain"
+    assert drain.monitored_quantity == "head"
+    assert drain.threshold == pytest.approx(100.0 + 8.0 / 0.3048, rel=1e-4)
+    assert drain.deadband == pytest.approx(14.0 / 0.3048, rel=1e-4)
+
+    head_rule = by_ctrl["_VALVE_V2"]
+    assert head_rule.type == m.ControlType.Threshold
+    assert head_rule.monitored_quantity == "head"
+    assert head_rule.condition == "gt"
+    assert head_rule.threshold == pytest.approx(10.0 / 0.3048, rel=1e-4)
+
+    psi_rule = by_ctrl["_PUMP_PU2"]
+    assert psi_rule.type == m.ControlType.Threshold
+    assert psi_rule.monitored_quantity == "pressure"
+    assert psi_rule.condition == "gt"
+    assert psi_rule.threshold == pytest.approx((10.0 / 0.3048) / m.PSI_TO_FT_EXACT, rel=1e-4)
+
+
+def test_load_inp_imported_rule_closes_valve_in_transient_run(tmp_path: Path) -> None:
+    """End-to-end physics check: an imported [RULES] pressure trip closes the valve during run()."""
+    def _make_inp(with_rule: bool) -> Path:
+        rule_block = (
+            """[RULES]
+RULE SHUT_ON_HIGH_P
+IF JUNCTION J1 PRESSURE ABOVE 40
+THEN VALVE V1 STATUS IS CLOSED
+"""
+            if with_rule
+            else ""
+        )
+        p = tmp_path / ("rule_trip_e2e.inp" if with_rule else "rule_open_e2e.inp")
+        p.write_text(
+            f"""[JUNCTIONS]
+J1   0   0
+J2   0   0
+
+[RESERVOIRS]
+R1   160
+R2   100
+
+[PIPES]
+P1   R1   J1   400   12   130   0   OPEN
+P2   J2   R2   400   12   130   0   OPEN
+
+[VALVES]
+V1   J1   J2   12   TCV   0
+
+{rule_block}
+[OPTIONS]
+UNITS GPM
+HEADLOSS H-W
+""",
+            encoding="utf-8",
+        )
+        return p
+
+    kwargs = dict(
+        use_wntr=False,
+        initial_flows={"P1": 500.0, "P2": 500.0, "V1": 500.0},
+        initial_heads={"J1": 155.0, "J2": 105.0},
+    )
+    res_open = m.load_inp(str(_make_inp(False)), **kwargs).run(total_time=1.0, dt=0.01)
+    res_rule = m.load_inp(str(_make_inp(True)), **kwargs).run(total_time=1.0, dt=0.01)
+
+    assert res_rule["valve_setting"]["_VALVE_V1"][-1] == pytest.approx(0.0)
+    assert res_open["valve_setting"]["_VALVE_V1"][-1] == pytest.approx(100.0)
+    q_open = float(np.mean(res_open["pipe_flow_gpm"]["_P_V1_dn"][-20:]))
+    q_rule = float(np.mean(res_rule["pipe_flow_gpm"]["_P_V1_dn"][-20:]))
+    # Rigid-column acceleration over 1.0 s under dH=60 ft, L=880 ft: Q ~ 500 + 700 -> ~1170 GPM open vs ~0 closed
+    assert q_open > 1000.0, f"Expected open baseline flow > 1000 GPM, got {q_open:.1f} GPM"
+    assert abs(q_rule) < 0.05 * q_open, (
+        f"Expected rule-closed valve stub flow < 5% of open ({q_open:.1f} GPM), got {q_rule:.1f} GPM"
+    )
