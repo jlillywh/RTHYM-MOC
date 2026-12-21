@@ -2855,9 +2855,11 @@ void MOCSolver::stepMOC() {
                         const double w = (ns_val - 2500.0) / 3000.0;
                         q_runaway = 0.65 * (1.0 - w) + 0.90 * w;
                     }
-                    // Smooth bounded transition from u = 1.0 (q_u = 1.0) to u = 1.8 (q_u = q_runaway)
+                    // Smooth bounded Hill-chart transition from u = 1.0 (q_u = 1.0, gentle BEP slope)
+                    // to u = 1.8 (q_u = q_runaway).
                     const double s_u = std::clamp((u_unit - 1.0) / 0.8, 0.0, 1.25);
-                    const double q_u = std::max(0.25, 1.0 + (q_runaway - 1.0) * (s_u / (0.6 + 0.4 * s_u)));
+                    const double s_u2 = s_u * s_u;
+                    const double q_u = std::max(0.25, 1.0 + (q_runaway - 1.0) * (s_u2 / (0.25 + 0.75 * s_u2)));
                     K = K / (q_u * q_u);
                 }
             }
@@ -3198,7 +3200,7 @@ void MOCSolver::stepMOC() {
                         set_upstream(pi, H_P);
                         newV[pi][0] = V_P;
                     }
-                } else {
+                } else if (in_pipes.empty()) {
                     // Wet-well single-pipe source pump (F11): solve parabolic pump head-flow
                     // curve H_out = H_suction + s^2 * H_shutoff - c_curve * Q * |Q| coupled
                     // with each discharge pipe's C- characteristic instead of constant head.
@@ -3223,7 +3225,35 @@ void MOCSolver::stepMOC() {
                     }
                     Q = std::max(0.0, Q_sum);
 
-                    // Integrate pump deceleration speed decay if power is lost and pump has inertia (multi-pipe only)
+                    // Integrate pump deceleration speed decay if power is lost and pump has inertia
+                    if (!n.has_power && n.inertia_wr2 > 0.0) {
+                        double Q_gpm = Q / GPM_TO_CFS;
+                        double q_ratio = (n.design_flow > 1e-6) ? Q_gpm / n.design_flow : 0.0;
+                        double torque_h = ns.rated_torque_ftlb * (0.5 * s2 + 0.5 * s * q_ratio);
+                        double I = n.inertia_wr2 / g;
+                        double omega_0 = 2.0 * M_PI_ * std::max(1.0, n.speed_rpm) / 60.0;
+                        double denom = I * omega_0;
+                        double ds = 0.0;
+                        if (denom > 1e-9) {
+                            ds = (-torque_h / denom) * dt_;
+                        }
+                        double s_new = std::clamp(s + ds, 0.0, 1.0);
+                        ns.input.current_speed = s_new * 100.0;
+                    }
+                } else {
+                    // Multi-pipe header pump with suction and discharge manifolds
+                    const double H_base = getInitialHead(ns);
+                    const double alpha_hp = ns.has_custom_pump_curve ? ns.pump_curve_a : (4.0 / 3.0) * H_D;
+                    for (int pi : in_pipes)  set_downstream(pi, std::max(H_vap, H_base - alpha_hp * s2));
+                    for (int pi : out_pipes) set_upstream  (pi, std::max(H_vap, H_base + alpha_hp * s2));
+
+                    double Q_sum = 0.0;
+                    for (int pi : in_pipes) {
+                        int last = pipes_[pi].num_nodes - 1;
+                        Q_sum += newV[pi][last] * pipes_[pi].area;
+                    }
+                    Q = std::max(0.0, Q_sum);
+
                     if (!n.has_power && n.inertia_wr2 > 0.0) {
                         double Q_gpm = Q / GPM_TO_CFS;
                         double q_ratio = (n.design_flow > 1e-6) ? Q_gpm / n.design_flow : 0.0;
