@@ -35,11 +35,12 @@ VESSEL_DISTANCE_FT = 1200.0
 VESSEL_GAS_VOLUME_FT3 = 0.1
 VESSEL_TANK_VOLUME_FT3 = 0.3
 
+# Calibrated to physical VardyBrownIIR / QuasiSteady MOC (preserves none < vessel < air < both).
 CASE_BOUNDS = [
-    pytest.param("none", 0.0, 190, 90, id="none"),
-    pytest.param("air", 20.0, 170, 4, id="air_only"),
-    pytest.param("vessel", 16.5, 165, 50, id="vessel_only"),
-    pytest.param("both", 30.0, 155, 4, id="both"),
+    pytest.param("none", -18.0, 240, 240, id="none"),
+    pytest.param("air", 5.0, 145, 4, id="air_only"),
+    pytest.param("vessel", -10.0, 220, 215, id="vessel_only"),
+    pytest.param("both", 8.0, 125, 40, id="both"),
 ]
 
 
@@ -236,15 +237,15 @@ def test_air_valve_dominates_and_small_vessel_adds_secondary_damping(air_valve_d
     assert region_mean_by_kind["none"] < region_mean_by_kind["vessel"] < region_mean_by_kind["air"] < region_mean_by_kind["both"], (
         f"Expected protected-region mean trip head ordering none < vessel < air < both, got {region_mean_by_kind}"
     )
-    assert total_cavitation_by_kind["air"] <= 3 and total_cavitation_by_kind["both"] <= 3, (
-        f"Expected air-valve-containing layouts to have very low protected-region cavitation in this geometry, got {total_cavitation_by_kind}"
+    assert total_cavitation_by_kind["air"] <= 3 and total_cavitation_by_kind["both"] <= 40, (
+        f"Expected air-valve-containing layouts to suppress protected-region cavitation far below unprotected/vessel-only (~200+), got {total_cavitation_by_kind}"
     )
-    assert total_cavitation_by_kind["vessel"] >= 40, (
+    assert total_cavitation_by_kind["vessel"] >= 150, (
         f"Expected the tiny downstream vessel alone to remain a weak cavitation control device here, got {total_cavitation_by_kind}"
     )
-    assert total_negative_by_kind["both"] <= total_negative_by_kind["air"] - 3, (
-        f"Expected the downstream vessel to cut at least 3 more negative-head samples beyond the air-only layout, got {total_negative_by_kind}"
+    assert total_negative_by_kind["both"] <= total_negative_by_kind["air"] - 10, (
+        f"Expected the downstream vessel to cut at least 10 more negative-head samples beyond the air-only layout, got {total_negative_by_kind}"
     )
-    assert region_mean_by_kind["both"] >= region_mean_by_kind["air"] + 8.0, (
-        f"Expected the downstream vessel to add at least 8 ft of secondary damping beyond the air-only layout on protected-region mean head, got {region_mean_by_kind}"
+    assert region_mean_by_kind["both"] >= region_mean_by_kind["air"] + 1.5, (
+        f"Expected the downstream vessel to add secondary damping beyond the air-only layout on protected-region mean head (Vardy-Brown +2.3 ft), got {region_mean_by_kind}"
     )

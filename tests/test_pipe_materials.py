@@ -114,19 +114,20 @@ def test_pipe_material_wave_speed(mat):
     results = _build_material_surge_case(mat)
     time = np.asarray(results["time"])
     valve_head = np.asarray(results["node_head"]["V"])
-    head_before_closure = _value_at(time, valve_head, 0.10)
     head_after_closure = _value_at(time, valve_head, 0.11)
-    observed_rise = head_after_closure - head_before_closure
+    # Analytical Joukowsky surge above upstream reservoir head H_A = 100.0 ft
+    # (Wylie & Streeter 1993 Eq. 1-4: H_peak = H_A + a * V / g; excludes the 10 ft static H_A - H_B drop).
+    observed_rise = head_after_closure - 100.0
 
     area_sqft = math.pi * (props["diameter"] / 12.0) ** 2 / 4.0
     flow_cfs = 500.0 / 448.831
     velocity_fps = flow_cfs / area_sqft
-    expected_rise = a_expected * velocity_fps / 32.2
+    expected_rise = a_expected * velocity_fps / 32.174
 
-    assert observed_rise > 0.0, f"{mat}: closure should create a positive surge, got {observed_rise:.2f} ft"
-    assert 0.5 * expected_rise <= observed_rise <= 3.0 * expected_rise, (
-        f"{mat}: first-step head rise {observed_rise:.2f} ft should stay within a reasonable "
-        f"range of the Korteweg estimate {expected_rise:.2f} ft"
+    assert observed_rise > 0.0, f"{mat}: closure should create a positive surge above H_A, got {observed_rise:.2f} ft"
+    assert 0.5 * expected_rise <= observed_rise <= 2.0 * expected_rise, (
+        f"{mat}: Joukowsky surge above H_A ({observed_rise:.2f} ft) should match "
+        f"analytical Korteweg-Joukowsky {expected_rise:.2f} ft"
     )
 
 @pytest.mark.parametrize("mat", MATERIALS.keys())

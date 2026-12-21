@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -61,9 +63,9 @@ def _build_valve_closure_solver() -> m.MOCSolver:
     return solver
 
 
-def test_transient_friction_model_default_is_brunone_iir() -> None:
+def test_transient_friction_model_default_is_vardy_brown_iir() -> None:
     solver = m.MOCSolver()
-    assert solver.get_friction_model() == m.TransientFrictionModel.BrunoneIIR
+    assert solver.get_friction_model() == m.TransientFrictionModel.VardyBrownIIR
 
 
 def test_transient_friction_model_set_get() -> None:
@@ -72,20 +74,20 @@ def test_transient_friction_model_set_get() -> None:
     assert solver.get_friction_model() == m.TransientFrictionModel.Steady
 
 
-def test_default_run_matches_explicit_brunone_iir() -> None:
+def test_default_run_matches_explicit_vardy_brown_iir() -> None:
     baseline = _build_valve_closure_solver()
     explicit = _build_valve_closure_solver()
 
     res_default = baseline.run(total_time=0.5, dt=0.01)
-    res_brunone = explicit.run(
+    res_vb = explicit.run(
         total_time=0.5,
         dt=0.01,
-        friction_model=m.TransientFrictionModel.BrunoneIIR,
+        friction_model=m.TransientFrictionModel.VardyBrownIIR,
     )
 
     np.testing.assert_allclose(
         res_default["node_head"]["V1"],
-        res_brunone["node_head"]["V1"],
+        res_vb["node_head"]["V1"],
         rtol=0.0,
         atol=0.0,
     )
@@ -203,11 +205,11 @@ def test_quasi_steady_has_no_unsteady_term_like_steady_at_uniform_flow() -> None
     )
 
 
-def test_vitkovsky_friction_differs_from_brunone_iir() -> None:
-    brunone = _build_valve_closure_solver()
+def test_vitkovsky_friction_differs_from_vardy_brown_iir() -> None:
+    vb = _build_valve_closure_solver()
     vitkovsky = _build_valve_closure_solver()
 
-    res_brunone = brunone.run(total_time=0.5, dt=0.01)
+    res_vb = vb.run(total_time=0.5, dt=0.01)
     res_vitkovsky = vitkovsky.run(
         total_time=0.5,
         dt=0.01,
@@ -215,34 +217,51 @@ def test_vitkovsky_friction_differs_from_brunone_iir() -> None:
     )
 
     assert not np.allclose(
-        res_brunone["node_head"]["V1"],
+        res_vb["node_head"]["V1"],
         res_vitkovsky["node_head"]["V1"],
         rtol=0.0,
         atol=1e-9,
     )
 
 
-def test_vitkovsky_friction_damps_more_than_brunone_iir_late() -> None:
-    """Vitkovsky should dissipate late oscillations more than BrunoneIIR on this case."""
-    brunone = _build_valve_closure_solver()
+def test_vitkovsky_matches_vitkovsky_corrected_and_damps_more_than_steady_late() -> None:
+    """Vitkovsky uses the corrected sign (+a*|dV/dx|) and damps late oscillations vs Steady."""
+    steady = _build_valve_closure_solver()
     vitkovsky = _build_valve_closure_solver()
+    vit_corr = _build_valve_closure_solver()
 
-    res_brunone = brunone.run(total_time=2.0, dt=0.01)
+    res_steady = steady.run(
+        total_time=2.0,
+        dt=0.01,
+        friction_model=m.TransientFrictionModel.Steady,
+    )
     res_vitkovsky = vitkovsky.run(
         total_time=2.0,
         dt=0.01,
         friction_model=m.TransientFrictionModel.Vitkovsky,
     )
+    res_vit_corr = vit_corr.run(
+        total_time=2.0,
+        dt=0.01,
+        friction_model=m.TransientFrictionModel.VitkovskyCorrected,
+    )
 
-    time_s = np.asarray(res_brunone["time"])
+    np.testing.assert_allclose(
+        res_vitkovsky["node_head"]["V1"],
+        res_vit_corr["node_head"]["V1"],
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+    time_s = np.asarray(res_steady["time"])
     mask = (time_s >= 1.0) & (time_s <= 2.0)
-    brunone_late = float(
-        np.mean(np.abs(np.asarray(res_brunone["node_head"]["V1"])[mask] - 150.0))
+    steady_late = float(
+        np.mean(np.abs(np.asarray(res_steady["node_head"]["V1"])[mask] - 150.0))
     )
     vit_late = float(
         np.mean(np.abs(np.asarray(res_vitkovsky["node_head"]["V1"])[mask] - 150.0))
     )
-    assert brunone_late > vit_late
+    assert steady_late > vit_late
 
 
 def _period_peak_envelope(

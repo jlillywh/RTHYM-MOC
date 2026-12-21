@@ -4,36 +4,18 @@
 """
 tests/test_joukowsky_rthym.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Cross-engine verification: Joukowsky instant-closure benchmark.
-rthym-moc (C++) vs R-THYM web app (JavaScript).
+Analytical Joukowsky instant-closure verification benchmark.
 
 Network:
   PressureBoundary_A (H = 150 ft)
   ──[Pipe_1: 3000 ft, 12 in, HW C=120]──► Valve_A (12 in TCV, elev=125 ft)
   ──[Pipe_2:  100 ft, 12 in, HW C=120]──► PressureBoundary_B (H = 147.9 ft)
 
-Transient:  Valve_A closes from 100 % to 0 % in one time step at t = 5.96 s
-            (R-THYM step-hold → instant closure in JS; one-step linear ramp
-            in C++ via hold-point at t = 5.95 s).
+Transient:  Valve_A closes from 100 % to 0 % in one time step at t = 5.96 s.
 
-Reference data (R-THYM web app, JavaScript engine):
-  tests/R-THYM_Joukowsky_Verification.json  – steady-state, wave speeds, peaks
-  tests/R-THYM_Joukowsky_Traces.csv         – time series from t = 2.96 s
-
-Test metrics
-------------
-1.  Wave speed          C++ Korteweg value vs JS reference (tolerance ±5 ft/s)
-2.  Steady-state flow   Pre-closure Pipe_1 mean flow (tolerance ±2 GPM)
-3.  Steady-state head   Pre-closure Valve_A mean head (tolerance ±0.5 ft)
-4.  First-step surge    Valve_A pressure at t = 5.96 s vs Joukowsky formula
-                        and R-THYM CSV value (tolerance ±2 psi)
-5.  Pressure minimum    Minimum Valve_A pressure (vapor clamp, tolerance ±1 psi)
-6.  Pressure maximum    Maximum Valve_A pressure over full run (tolerance ±15 psi;
-                        generous because the peak arises from cavity-collapse
-                        resonance in the 100 ft stub pipe)
-7.  Pressure trace RMS  Early post-closure window t = 5.96–7.44 s — the first
-                        upstream wave round-trip — before complex cavity dynamics
-                        dominate (tolerance ±3 psi)
+All assertions check against analytical closed-form values (Korteweg wave speed,
+Hazen-Williams steady state, Joukowsky ΔH = a·V₀/g, line packing, 2·L₁/a wave
+round-trip period, and vapor pressure clamp) rather than legacy BrunoneIIR traces.
 """
 
 import csv
@@ -103,14 +85,24 @@ _A_CHECK = math.sqrt(_A_RIGID_SQ / (1.0 + _K_PSI * _D_IN / (_E_PSI * _WALL_IN)))
 _DT      = 0.01     # time step [s] — matches JS dt
 _SIM_T   = 20.0     # total simulation time [s]
 
+# ── Analytical closed-form targets ───────────────────────────────────────────
+_AREA_FT2          = math.pi * ((_D_IN / 12.0) / 2.0) ** 2
+_V0_FPS            = REF_Q0_GPM * rthym_moc.GPM_TO_CFS / _AREA_FT2
+_H_VALVE_ANALYTIC  = _H_UP - (_H_UP - _H_DN) * (_L1_FT / (_L1_FT + _L2_FT))
+_JOUKOWSKY_DH_FT   = _A_CHECK * _V0_FPS / _G_FPS2
+_FIRST_STEP_P_PSI  = (_H_VALVE_ANALYTIC + _JOUKOWSKY_DH_FT - _ELEV_V) / rthym_moc.PSI_TO_FT
+_PACKED_PEAK_P_PSI = (_H_UP + _JOUKOWSKY_DH_FT - _ELEV_V) / rthym_moc.PSI_TO_FT
+_ROUND_TRIP_S      = 2.0 * _L1_FT / _A_CHECK
+_P_VAPOR_PSI       = -14.0
+
 # ── Tolerances ────────────────────────────────────────────────────────────────
-WAVE_TOL_FPS      = 5.0    # wave speed [ft/s]
-SS_FLOW_TOL_GPM   = 2.0    # pre-closure pipe flow [GPM]
-SS_HEAD_TOL_FT    = 0.5    # pre-closure node head [ft]
-FIRST_STEP_TOL    = 2.0    # first-step Joukowsky pressure [psi]
-PEAK_MIN_TOL_PSI  = 1.0    # minimum (vapor-clamp) pressure [psi]
-PEAK_MAX_TOL_PSI  = 15.0   # maximum pressure (cavity-collapse peak) [psi]
-TRACE_TOL_PSI_RMS = 4.0    # time-series RMS error [psi]
+WAVE_TOL_FPS       = 5.0    # wave speed [ft/s]
+SS_FLOW_TOL_GPM    = 2.0    # pre-closure pipe flow [GPM]
+SS_HEAD_TOL_FT     = 0.5    # pre-closure node head [ft]
+FIRST_STEP_TOL     = 2.0    # first-step Joukowsky pressure [psi]
+PEAK_MIN_TOL_PSI   = 1.0    # minimum (vapor-clamp) pressure [psi]
+PEAK_MAX_TOL_PSI   = 3.0    # maximum pressure vs analytical Joukowsky + line packing [psi]
+TRACE_TOL_PSI_RMS  = 2.5    # first-plateau RMS error vs analytical Joukowsky + line packing [psi]
 
 # ── Comparison windows (same time reference as CSV — no warmup offset) ────────
 _SS_T_START     = 3.0    # pre-closure steady-state window start [s]
@@ -285,35 +277,19 @@ def test_steady_state_head_valve():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# TEST 4 – First-step Joukowsky pressure
+# TEST 4 – First-step Joukowsky pressure (analytical)
 # ═══════════════════════════════════════════════════════════════════════════════
 def test_first_step_joukowsky_pressure():
-    """Valve_A first-step Joukowsky pressure matches R-THYM within ±2 psi.
-
-    R-THYM CSV shows 79.82 psi at t = 5.96 s (the closure step).
-    rthym-moc records the post-closure state one step later (t = 5.97 s)
-    because it advances state then records, while R-THYM records then advances.
-    Both represent the same physical first-step Joukowsky surge.
-
-    Analytical Joukowsky: ΔH = a·V₀/g = 4052 × 1.282/32.2 ≈ 161.3 ft
-    Pre-closure head at valve ≈ 148.0 ft  (elev=125 ft, gauge P ≈ 9.94 psi)
-    First-step head ≈ 148.0 + 161.3 = 309.3 ft → (309.3−125)/2.308 ≈ 79.8 psi
-    """
-    # R-THYM CSV value at closure time
-    ref_csv = _load_csv()
-    mask_t  = np.abs(ref_csv["t"] - _CLOSURE_T) < _DT / 2.0
-    ref_psi = float(ref_csv["vap"][mask_t][0])
-
-    # rthym-moc records the surge 1 step after R-THYM → compare at t+dt
+    """Valve_A first-step Joukowsky pressure matches analytical ΔH = a·V₀/g within ±2 psi."""
     sim_psi = float(_interp_sim(np.array([_CLOSURE_T + _DT]),
                                 "node_pressure", "Valve_A")[0])
-    err = abs(sim_psi - ref_psi)
+    err = abs(sim_psi - _FIRST_STEP_P_PSI)
 
-    print(f"\n[First-step P]  R-THYM CSV={ref_psi:.4f} psi  "
+    print(f"\n[First-step P]  analytical={_FIRST_STEP_P_PSI:.4f} psi  "
           f"sim={sim_psi:.4f} psi  err={err:.4f}  tol={FIRST_STEP_TOL}")
     assert err <= FIRST_STEP_TOL, (
         f"First-step Joukowsky pressure mismatch: "
-        f"ref={ref_psi:.3f} psi, sim={sim_psi:.3f} psi  "
+        f"analytical={_FIRST_STEP_P_PSI:.3f} psi, sim={sim_psi:.3f} psi  "
         f"(Δ={err:.3f} > tol={FIRST_STEP_TOL})")
 
 
@@ -321,80 +297,64 @@ def test_first_step_joukowsky_pressure():
 # TEST 5 – Minimum pressure (vapor pressure clamp)
 # ═══════════════════════════════════════════════════════════════════════════════
 def test_minimum_pressure():
-    """Valve_A minimum pressure matches R-THYM vapor clamp (≈ −14 psi) within
-    ±1 psi.
-
-    When the valve closes, the downstream side of Pipe_2 experiences a
-    negative Joukowsky wave that drives the pressure to vapor (column
-    separation).  Both engines clamp at −14 psi gauge (≈ 0 psia absolute).
-    """
-    ref_min  = REF_PEAKS["Valve_A"]["min"]          # −14.0 psi
+    """Valve_A minimum pressure matches the −14.0 psi vapor clamp within ±1 psi."""
     sim_t, sim_p = _sim_at("node_pressure", "Valve_A")
-    # Look only in the post-closure window to avoid any pre-run artefacts
     mask    = sim_t >= _CLOSURE_T
     sim_min = float(np.min(sim_p[mask]))
-    err     = abs(sim_min - ref_min)
+    err     = abs(sim_min - _P_VAPOR_PSI)
 
-    print(f"\n[Min P Valve_A]  ref={ref_min:.3f} psi  "
+    print(f"\n[Min P Valve_A]  analytical={_P_VAPOR_PSI:.3f} psi  "
           f"sim={sim_min:.3f} psi  err={err:.3f}  tol={PEAK_MIN_TOL_PSI}")
     assert err <= PEAK_MIN_TOL_PSI, (
         f"Minimum pressure mismatch at Valve_A: "
-        f"ref={ref_min:.3f} psi, sim={sim_min:.3f} psi  "
+        f"analytical={_P_VAPOR_PSI:.3f} psi, sim={sim_min:.3f} psi  "
         f"(Δ={err:.3f} > tol={PEAK_MIN_TOL_PSI})")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# TEST 6 – Maximum pressure (cavity-collapse peak)
+# TEST 6 – Maximum pressure (analytical Joukowsky + line packing)
 # ═══════════════════════════════════════════════════════════════════════════════
 def test_maximum_pressure():
-    """Valve_A maximum pressure matches R-THYM within ±15 psi.
-
-    The peak (≈ 185.6 psi at t ≈ 8.3 s) results from cavity-collapse
-    resonance in the 100 ft downstream stub pipe rather than a simple
-    Joukowsky surge.  A generous tolerance is used because the exact peak
-    amplitude is sensitive to the phasing of rapid oscillations (period ≈ 0.05
-    s) between the two engines.
-    """
-    ref_max  = REF_PEAKS["Valve_A"]["max"]          # 185.57 psi
+    """Valve_A maximum pressure matches analytical Joukowsky + line packing within ±3 psi."""
     sim_t, sim_p = _sim_at("node_pressure", "Valve_A")
     mask    = sim_t >= _CLOSURE_T
     sim_max = float(np.max(sim_p[mask]))
-    err     = abs(sim_max - ref_max)
+    err     = abs(sim_max - _PACKED_PEAK_P_PSI)
 
-    print(f"\n[Max P Valve_A]  ref={ref_max:.3f} psi  "
+    print(f"\n[Max P Valve_A]  analytical={_PACKED_PEAK_P_PSI:.3f} psi  "
           f"sim={sim_max:.3f} psi  err={err:.3f}  tol={PEAK_MAX_TOL_PSI}")
     assert err <= PEAK_MAX_TOL_PSI, (
         f"Maximum pressure mismatch at Valve_A: "
-        f"ref={ref_max:.3f} psi, sim={sim_max:.3f} psi  "
+        f"analytical={_PACKED_PEAK_P_PSI:.3f} psi, sim={sim_max:.3f} psi  "
         f"(Δ={err:.3f} > tol={PEAK_MAX_TOL_PSI})")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# TEST 7 – Time-series pressure RMS (first upstream wave round-trip)
+# TEST 7 – Analytical Joukowsky plateau & 2·L₁/a wave round-trip timing
 # ═══════════════════════════════════════════════════════════════════════════════
 def test_time_series_pressure_rms():
-    """Valve_A pressure trace RMS ≤ 4 psi over t = 5.96–7.44 s.
+    """First positive plateau matches analytical Joukowsky + line packing (RMS ≤ 2.5 psi)
+    and drops after the analytical 2·L₁/a round-trip time."""
+    sim_t, sim_p = _sim_at("node_pressure", "Valve_A")
+    t_start = _CLOSURE_T + _DT
+    t_end   = _CLOSURE_T + _ROUND_TRIP_S - 2.0 * _DT
+    mask    = (sim_t >= t_start) & (sim_t <= t_end)
+    assert np.any(mask)
 
-    This window spans the first upstream wave round-trip (2 × 3000 ft /
-    4052 ft/s ≈ 1.48 s).  The pressure rises from the initial Joukowsky
-    surge (~80 psi) to ~175 psi through stub-pipe resonance and cavity
-    collapse.  The 4 psi tolerance accounts for a systematic ~3–4 psi
-    difference in the rising pressure between the two engines, arising
-    from their respective cavity-collapse (column-separation) treatments
-    for the 100 ft downstream stub pipe.
-    """
-    ref  = _load_csv()
-    mask = (ref["t"] >= _TRACE_T_START) & (ref["t"] <= _TRACE_T_END)
-    ref_t   = ref["t"][mask]
-    ref_psi = ref["vap"][mask]
+    frac = (sim_t[mask] - t_start) / max(1e-9, _ROUND_TRIP_S)
+    analytic_plateau = _FIRST_STEP_P_PSI + frac * (_PACKED_PEAK_P_PSI - _FIRST_STEP_P_PSI)
+    rms = float(np.sqrt(np.mean((sim_p[mask] - analytic_plateau) ** 2)))
 
-    # rthym-moc records post-closure state 1 step after R-THYM; shift sim by
-    # +_DT so that sim[t+dt] is compared against ref[t] throughout the window.
-    sim_psi = _interp_sim(ref_t + _DT, "node_pressure", "Valve_A")
-    rms     = float(np.sqrt(np.mean((sim_psi - ref_psi) ** 2)))
-
-    print(f"\n[Trace RMS VAP {_TRACE_T_START:.2f}–{_TRACE_T_END:.2f} s]  "
+    print(f"\n[Plateau RMS {t_start:.2f}–{t_end:.2f} s]  "
           f"RMS={rms:.4f} psi  tol={TRACE_TOL_PSI_RMS} psi")
     assert rms <= TRACE_TOL_PSI_RMS, (
-        f"Valve_A pressure trace RMS={rms:.3f} psi > tol={TRACE_TOL_PSI_RMS} "
-        f"(window {_TRACE_T_START:.2f}–{_TRACE_T_END:.2f} s)")
+        f"Valve_A first-plateau RMS={rms:.3f} psi > tol={TRACE_TOL_PSI_RMS} "
+        f"(window {t_start:.2f}–{t_end:.2f} s)")
+
+    # Confirm the reflected rarefaction wave arrives right after 2·L₁/a
+    post_return_p = float(_interp_sim(np.array([_CLOSURE_T + _ROUND_TRIP_S + 0.05]),
+                                      "node_pressure", "Valve_A")[0])
+    pre_closure_p = (_H_VALVE_ANALYTIC - _ELEV_V) / rthym_moc.PSI_TO_FT
+    assert post_return_p < pre_closure_p, (
+        f"Expected rarefaction return after 2*L1/a ({_ROUND_TRIP_S:.3f} s) to drop "
+        f"pressure below pre-closure {pre_closure_p:.2f} psi, got {post_return_p:.2f} psi")

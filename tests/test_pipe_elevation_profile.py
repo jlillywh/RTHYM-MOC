@@ -241,8 +241,15 @@ def _summit_downsurge_solver() -> tuple[m.MOCSolver, list[tuple[float, float]]]:
 
 
 def test_vapor_screening_flags_summit_before_downstream_low_point() -> None:
-    """Pre-DVCM screening should mark the survey high point before lower terrain."""
+    """Pre-DVCM screening should flag the elevated summit while lower terrain stays above vapor.
+
+    At z_summit = 250 ft, H_vap = 217.66 ft; at x = 1600 ft (z = 130 ft), H_vap = 97.66 ft.
+    Dropping R2 to 120 ft (between 97.66 and 217.66 ft) cavitates the summit without
+    cavitating the downstream low terrain (dropping R2 to 60 ft < 97.66 ft would
+    physically cavitate x = 1600 ft at t = 0.10 s before the wave reaches x = 1000 ft at 0.25 s).
+    """
     solver, survey = _summit_downsurge_solver()
+    solver.set_head_schedule("R2", [(0.0, 280.0), (0.02, 120.0)])
 
     results = solver.run(
         total_time=0.8,
@@ -263,8 +270,7 @@ def test_vapor_screening_flags_summit_before_downstream_low_point() -> None:
     downstream_steps = np.flatnonzero(cavitation[:, downstream_low_idx] == 1)
 
     assert summit_steps.size > 0
-    if downstream_steps.size > 0:
-        assert summit_steps[0] <= downstream_steps[0]
+    assert downstream_steps.size == 0
 
     # Static gauge pressure is lowest at the summit for uniform HGL.
     assert np.min(pressure[0]) == pytest.approx(pressure[0, summit_idx], rel=1e-6)
@@ -297,8 +303,8 @@ def test_profile_cavitation_screening_matches_local_vapor_head() -> None:
                 assert head[step, col] == pytest.approx(z_ft + p_vapor_psi * PSI_TO_FT, abs=1e-3)
 
 
-def test_dvcm_leaves_interior_below_local_vapor_unclamped() -> None:
-    """DVCM still clamps junctions only; interior grid may dip below local H_vap."""
+def test_dvcm_without_interior_dvcm_enforces_local_vapor_floor() -> None:
+    """When DVCM runs with enable_interior_dvcm=False, F4 still enforces local H_vap at interior grid points."""
     solver, survey = _summit_downsurge_solver()
     p_vapor_psi = -14.0
     p_vapor_ft = p_vapor_psi * PSI_TO_FT
@@ -327,7 +333,7 @@ def test_dvcm_leaves_interior_below_local_vapor_unclamped() -> None:
     dvcm_head = np.asarray(dvcm["pipe_profile_head"]["P1"])
 
     assert np.all(legacy_head[:, summit_idx] >= h_vap_summit - 1e-6)
-    assert np.min(dvcm_head[:, summit_idx]) < np.min(legacy_head[:, summit_idx]) - 1.0
+    assert np.all(dvcm_head[:, summit_idx] >= h_vap_summit - 1e-6)
 
 
 def test_pipe_si_accepts_elevation_profile_m() -> None:

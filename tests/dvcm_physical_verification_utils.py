@@ -156,7 +156,10 @@ def evaluate_mass_conservation(
         if active[i] != 1 or delta_v <= 1e-12:
             continue
 
-        expected = min(abs(q_net_cfs[i]) * dt, max_step_delta_ft3)
+        # Wylie & Streeter (1993) §8.2 Eq. 8-2 trapezoidal DVCM volume integration
+        # (psi = 0.5): dV = 0.5 * (Q_net[i-1] + Q_net[i]) * dt.
+        q_trap_cfs = 0.5 * (q_net_cfs[i - 1] + q_net_cfs[i])
+        expected = min(max(q_trap_cfs * dt, 0.0), max_step_delta_ft3)
         err = abs(delta_v - expected)
         abs_errors.append(err)
         rel_errors.append(err / max(expected, 1e-12))
@@ -225,8 +228,9 @@ def evaluate_collapse_spike(
 
     expected_dh = a_adj * v_before / (g * area_ft2 * dt)
 
-    end = min(len(head), step + peak_window_steps + 1)
-    observed_peak = float(head[step:end].max())
+    # Evaluate head rise at the exact collapse step (Wylie & Streeter §8.2);
+    # scanning subsequent steps can mix in arriving boundary-reflection waves.
+    observed_peak = float(head[step])
     observed_dh = observed_peak - h_vap
     rel_err = abs(observed_dh - expected_dh) / max(expected_dh, 1e-9)
 

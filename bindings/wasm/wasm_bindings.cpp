@@ -67,6 +67,12 @@ emscripten::val convert_snapshot_to_val(const StepSnapshot& snapshot) {
         set_optional_double(node_res, "cumulativeLoss", node.air_cumulative_loss_gal);
         set_optional_double(node_res, "tankFlowGPM", node.tank_flow_gpm);
         set_optional_double(node_res, "valvePosition", node.valve_position);
+        node_res.set("minHeadFt", node.min_head_ft);
+        node_res.set("maxHeadFt", node.max_head_ft);
+        node_res.set("minPressurePsi", node.min_pressure_psi);
+        node_res.set("maxPressurePsi", node.max_pressure_psi);
+        node_res.set("minHeadTimeS", node.min_head_time_s);
+        node_res.set("maxHeadTimeS", node.max_head_time_s);
         nodes_obj.set(node.id, node_res);
     }
 
@@ -179,6 +185,10 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("design_head", &NodeInput::design_head)
         .property("design_flow", &NodeInput::design_flow)
         .property("k_open", &NodeInput::k_open)
+        .property("set_head", &NodeInput::set_head)
+        .property("opening_time", &NodeInput::opening_time)
+        .property("closing_time", &NodeInput::closing_time)
+        .property("tailwater_depth", &NodeInput::tailwater_depth)
         .property("diameter", &NodeInput::diameter)
         .property("air_release_head", &NodeInput::air_release_head)
         .property("air_release_diameter", &NodeInput::air_release_diameter)
@@ -191,11 +201,17 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("loss_coeff_out",   &NodeInput::loss_coeff_out)
         .property("closure_time",     &NodeInput::closure_time)
         .property("flipped",          &NodeInput::flipped)
+        .property("upstream_pipe",    &NodeInput::upstream_pipe)
         .property("inertia_wr2",      &NodeInput::inertia_wr2)
         .property("speed_rpm",        &NodeInput::speed_rpm)
         .property("efficiency",       &NodeInput::efficiency)
         .property("ramp_time",        &NodeInput::ramp_time)
         .property("specific_speed",   &NodeInput::specific_speed);
+
+    enum_<FrictionFormula>("FrictionFormula")
+        .value("HazenWilliams", FrictionFormula::HazenWilliams)
+        .value("DarcyWeisbach", FrictionFormula::DarcyWeisbach)
+        .value("ChezyManning", FrictionFormula::ChezyManning);
 
     class_<PipeInput>("PipeInput")
         .constructor<>()
@@ -205,6 +221,7 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("length", &PipeInput::length)
         .property("diameter", &PipeInput::diameter)
         .property("roughness", &PipeInput::roughness)
+        .property("friction_formula", &PipeInput::friction_formula)
         .property("minor_loss", &PipeInput::minor_loss)
         .property("flow_gpm", &PipeInput::flow_gpm)
         .property("wall_thickness", &PipeInput::wall_thickness)

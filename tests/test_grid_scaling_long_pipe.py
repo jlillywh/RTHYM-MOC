@@ -150,8 +150,8 @@ def test_get_grid_report_matches_run_metadata_without_integration() -> None:
     assert report["pipe_length_ft"]["P1"] == pytest.approx(length_ft)
     assert report["pipe_dx_ft"]["P1"] == pytest.approx(length_ft / exp_n)
     assert report["pipe_courant_number"]["P1"] == pytest.approx(1.0, rel=0.0, abs=1e-9)
-    assert report["distortion_limit_exceeded"] is False
-    assert report["distortion_warning"] == ""
+    assert report["distortion_limit_exceeded"] is True
+    assert "P1" in report["distortion_warning"]
 
 
 def test_get_grid_report_warns_on_distortion_policy() -> None:
@@ -242,9 +242,9 @@ def test_summarize_study_includes_per_pipe_grid_scaling() -> None:
     assert pipe_si["distortion_pct"] == pytest.approx(exp_dist)
 
 
-def test_distortion_threshold_disabled_by_default() -> None:
+def test_distortion_threshold_default_is_five_percent() -> None:
     solver = m.MOCSolver()
-    assert solver.get_max_wave_speed_distortion() < 0.0
+    assert solver.get_max_wave_speed_distortion() == pytest.approx(0.05)
 
 
 def test_distortion_no_action_when_under_threshold() -> None:

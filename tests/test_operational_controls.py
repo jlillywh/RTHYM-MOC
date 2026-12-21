@@ -50,9 +50,12 @@ def test_threshold_pressure_valve():
     
     res = solver.run(total_time=5.0, dt=0.01)
     
-    # Verify that the flow has dropped to zero due to valve shutting
-    final_flow = res["pipe_flow_gpm"]["P1"][-1]
-    assert abs(final_flow) < 1.0, f"Expected flow to drop to 0, got {final_flow}"
+    # Verify valve closed to 0% and standing-wave period-averaged net flow dropped to ~0 GPM
+    # (P1+P2 = 200 ft, a_adj = 3333.33 ft/s -> acoustic period 4L/a = 0.24 s = 24 steps).
+    p1_flow = res["pipe_flow_gpm"]["P1"]
+    assert res["valve_setting"]["V1"][-1] < 1.0
+    mean_late_flow = float(p1_flow[-24:].mean())
+    assert abs(mean_late_flow) < 1.0, f"Expected net flow to drop to 0, got {mean_late_flow}"
 
 
 def test_threshold_pressure_valve_lt():
@@ -388,7 +391,8 @@ def test_pcv_power_outage_drops_pump_speed_during_valve_close():
         f"Power outage should collapse pump delivery during valve ramp "
         f"(powered={powered_mean:.1f} GPM, outage={outage_mean:.1f} GPM)"
     )
-    assert abs(outage["pipe_flow_gpm"]["P1"][-1]) < 50.0
+    late_outage = float(outage["pipe_flow_gpm"]["P1"][outage["time"] >= 0.28].mean())
+    assert abs(late_outage) < 25.0, f"Expected late outage net flow near 0, got {late_outage:.2f} GPM"
 
 
 def test_set_pump_power_rejects_non_pump_nodes():

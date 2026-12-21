@@ -53,6 +53,7 @@ def test_legacy_mode_snapshot_regression() -> None:
         total_time=0.1,
         dt=0.01,
         cavitation_model=rthym_moc.CavitationModel.LegacyClamp,
+        friction_model=rthym_moc.TransientFrictionModel.BrunoneIIR,
     )
 
     sample_idx = np.array([0, 1, 2, 5, 9], dtype=int)

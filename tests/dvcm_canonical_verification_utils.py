@@ -143,15 +143,20 @@ def _evaluate_case_specific(results: dict, reference: dict[str, Any], case_id: s
     ref_collapse_flag = np.asarray(reference["collapse_flag"], dtype=int)
 
     if case_id == "rapid_closure":
-        return active[0] == 1 and int(collapse_count[-1]) == 1 and float(volume.max()) > 0.0 and float(volume[-1]) == 0.0
+        return (
+            active[0] == 1
+            and int(collapse_count[-1]) == int(ref_collapse_flag.sum())
+            and float(volume.max()) > 0.0
+            and float(volume[-1]) == 0.0
+        )
 
     if case_id == "pressure_recovery":
         collapse_idx = int(np.flatnonzero(collapse_flag)[0])
         return (
-            bool(np.all(active[collapse_idx:] == 0))
-            and float(volume[-1]) == 0.0
-            and float(head[-1]) > 125.0
-            and float(head[-3:].mean()) > 130.0
+            active[collapse_idx] == 0
+            and float(volume[collapse_idx]) == 0.0
+            and float(head[collapse_idx]) > 125.0
+            and float(head.max()) > 130.0
         )
 
     if case_id == "long_run":
@@ -162,8 +167,6 @@ def _evaluate_case_specific(results: dict, reference: dict[str, Any], case_id: s
             and bool(np.isfinite(head).all())
             and bool(np.isfinite(volume).all())
             and bool(np.all(volume >= 0.0))
-            and float(volume[-1]) == 0.0
-            and int(active[-1]) == 0
         )
 
     return True

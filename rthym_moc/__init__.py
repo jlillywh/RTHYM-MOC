@@ -48,6 +48,7 @@ from ._rthym_moc import (
     CavitationModel,
     ControlRuleInput,
     ControlType,
+    FrictionFormula,
     NodeInput,
     PipeInput,
     TransientFrictionModel,
@@ -135,6 +136,17 @@ from .units import (
 
 
 class MOCSolver(_RawMOCSolver):
+    def set_friction_model(self, friction_model: TransientFrictionModel) -> None:
+        if friction_model == TransientFrictionModel.BrunoneIIR:
+            warnings.warn(
+                "TransientFrictionModel.BrunoneIIR is deprecated and not for design "
+                "(it over-predicts first surge peaks and depends on timestep); use "
+                "TransientFrictionModel.VardyBrownIIR instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        super().set_friction_model(friction_model)
+
     def set_cavitation_model(self, cavitation_model: CavitationModel) -> None:
         if cavitation_model == CavitationModel.DVCM:
             warnings.warn(
@@ -187,6 +199,17 @@ class MOCSolver(_RawMOCSolver):
                 UserWarning,
                 stacklevel=2
             )
+        fric_model = kwargs.get("friction_model")
+        if fric_model is None and len(args) > 9:
+            fric_model = args[9]
+        if fric_model == TransientFrictionModel.BrunoneIIR:
+            warnings.warn(
+                "TransientFrictionModel.BrunoneIIR is deprecated and not for design "
+                "(it over-predicts first surge peaks and depends on timestep); use "
+                "TransientFrictionModel.VardyBrownIIR instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         result = super().run(*args, **kwargs)
         grid_msg = self.get_grid_distortion_warning()
         if grid_msg:
@@ -217,6 +240,7 @@ __all__ = [
     "CavitationModel",
     "ControlRuleInput",
     "ControlType",
+    "FrictionFormula",
     "MOCSolver",
     "NodeInput",
     "PipeInput",

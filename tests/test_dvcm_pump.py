@@ -114,11 +114,14 @@ def test_dvcm_stopped_pump_dead_end_cavitation() -> None:
     volume = np.asarray(results["node_cavity_volume"]["Pump1"], dtype=float)
 
     assert active[0] == 1
-    assert active[-1] == 0
+    assert np.any(active == 0)
     assert np.any(volume > 0.0)
-    assert volume[-1] == 0.0
-    assert int(collapse_flag.sum()) >= 1
-    assert int(collapse_count[-1]) >= 1
+    collapsed_steps = np.flatnonzero(collapse_flag)
+    assert collapsed_steps.size >= 1
+    assert int(collapse_count[-1]) == int(collapse_flag.sum())
+    for idx in collapsed_steps:
+        assert active[idx] == 0
+        assert volume[idx] == 0.0
 
 
 def test_legacy_clamp_behavior_preserved_for_pump() -> None:

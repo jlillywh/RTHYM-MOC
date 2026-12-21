@@ -1,5 +1,5 @@
 
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import numpy as np
 from numpy.typing import NDArray
@@ -31,7 +31,14 @@ class SimResultsDict(_SimResultsRequired, total=False):
     pipe_wave_speed_adjusted_fps: dict[str, float]
     pipe_distortion_pct: dict[str, float]
     pipe_num_segments: dict[str, int]
+    pipe_courant_number: dict[str, float]
     pipe_interior_dvcm_grid_indices: dict[str, list[int]]
+    node_min_head: dict[str, float]
+    node_max_head: dict[str, float]
+    node_min_pressure: dict[str, float]
+    node_max_pressure: dict[str, float]
+    pipe_min_head: dict[str, NDArray[np.float64]]
+    pipe_max_head: dict[str, NDArray[np.float64]]
 
 
 class GridReportDict(TypedDict, total=False):
@@ -64,6 +71,10 @@ class NodeInput:
     design_flow: float
     pump_curve: list[tuple[float, float]]
     k_open: float
+    set_head: float
+    opening_time: float
+    closing_time: float
+    tailwater_depth: float
     diameter: float
     air_release_head: float
     air_release_diameter: float
@@ -77,6 +88,7 @@ class NodeInput:
     closure_time: float
     closure_damping: float
     flipped: bool
+    upstream_pipe: str
     inertia_wr2: float
     speed_rpm: float
     efficiency: float
@@ -86,6 +98,12 @@ class NodeInput:
     def __init__(self) -> None: ...
 
 
+class FrictionFormula:
+    HazenWilliams: FrictionFormula
+    DarcyWeisbach: FrictionFormula
+    ChezyManning: FrictionFormula
+
+
 class PipeInput:
     id: str
     from_node: str
@@ -93,6 +111,7 @@ class PipeInput:
     length: float
     diameter: float
     roughness: float
+    friction_formula: FrictionFormula
     minor_loss: float
     flow_gpm: float
     wall_thickness: float
@@ -181,6 +200,12 @@ class MOCSolver:
     def set_wave_speed_distortion_action(self, action: str) -> None: ...
     def get_grid_distortion_warning(self) -> str: ...
     def get_grid_report(self, dt: float) -> GridReportDict: ...
+    def initGrid(self) -> None: ...
+    def stepMOC(self) -> None: ...
+    def set_dt(self, dt: float) -> None: ...
+    def get_dt(self) -> float: ...
+    def get_running_extremes(self) -> dict[str, Any]: ...
+    def capture_step_snapshot(self) -> dict[str, Any]: ...
     def set_pump_power(self, id: str, has_power: bool) -> None: ...
     def set_node_demand(self, id: str, demand_gpm: float) -> None: ...
     def set_node_head(self, id: str, head_ft: float) -> None: ...

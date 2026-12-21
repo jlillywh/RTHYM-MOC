@@ -39,11 +39,12 @@ def vapor_head_ft(elevation_ft: float) -> float:
 
 
 def volume_collapse_steps(volume_col: np.ndarray) -> list[int]:
+    """Return steps where an open cavity actually closes (V[i-1] > eps and V[i] <= eps)."""
     steps: list[int] = []
     for step in range(1, volume_col.shape[0]):
         if (
             volume_col[step - 1] > VOLUME_COLLAPSE_EPS_FT3
-            and volume_col[step] < volume_col[step - 1] - VOLUME_COLLAPSE_EPS_FT3
+            and volume_col[step] <= VOLUME_COLLAPSE_EPS_FT3
         ):
             steps.append(step)
     return steps

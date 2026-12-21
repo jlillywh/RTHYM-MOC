@@ -247,6 +247,31 @@ static py::dict results_to_dict(SimResults&& r) {
             num_segments[k.c_str()] = v;
         }
         out["pipe_num_segments"] = num_segments;
+
+        py::dict courant;
+        for (const auto& [k, v] : r.pipe_courant_number) {
+            courant[k.c_str()] = v;
+        }
+        out["pipe_courant_number"] = courant;
+    }
+
+    if (!r.node_max_head_ft.empty()) {
+        py::dict n_min_h, n_max_h, n_min_p, n_max_p;
+        for (const auto& [k, v] : r.node_min_head_ft) n_min_h[k.c_str()] = v;
+        for (const auto& [k, v] : r.node_max_head_ft) n_max_h[k.c_str()] = v;
+        for (const auto& [k, v] : r.node_min_pressure_psi) n_min_p[k.c_str()] = v;
+        for (const auto& [k, v] : r.node_max_pressure_psi) n_max_p[k.c_str()] = v;
+        out["node_min_head_ft"] = n_min_h;
+        out["node_max_head_ft"] = n_max_h;
+        out["node_min_pressure_psi"] = n_min_p;
+        out["node_max_pressure_psi"] = n_max_p;
+    }
+    if (!r.pipe_max_head_ft.empty()) {
+        py::dict p_min_h, p_max_h;
+        for (auto& [k, v] : r.pipe_min_head_ft) p_min_h[k.c_str()] = to_numpy(std::move(v));
+        for (auto& [k, v] : r.pipe_max_head_ft) p_max_h[k.c_str()] = to_numpy(std::move(v));
+        out["pipe_min_head_ft"] = p_min_h;
+        out["pipe_max_head_ft"] = p_max_h;
     }
 
     if (!r.pipe_interior_dvcm_grid_indices.empty()) {
@@ -402,6 +427,10 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("design_flow",      &NodeInput::design_flow)
         .def_readwrite("pump_curve",       &NodeInput::pump_curve)
         .def_readwrite("k_open",           &NodeInput::k_open)
+        .def_readwrite("set_head",         &NodeInput::set_head)
+        .def_readwrite("opening_time",     &NodeInput::opening_time)
+        .def_readwrite("closing_time",     &NodeInput::closing_time)
+        .def_readwrite("tailwater_depth",  &NodeInput::tailwater_depth)
         .def_readwrite("diameter",         &NodeInput::diameter)
         .def_readwrite("air_release_head", &NodeInput::air_release_head)
         .def_readwrite("air_release_diameter", &NodeInput::air_release_diameter)
@@ -413,9 +442,16 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("polytropic_n",     &NodeInput::polytropic_n)
         .def_readwrite("loss_coeff_in",    &NodeInput::loss_coeff_in)
         .def_readwrite("loss_coeff_out",   &NodeInput::loss_coeff_out)
-        // CheckValve closure dynamics
+        // CheckValve closure dynamics & orientation-free device topology (F5)
         .def_readwrite("closure_time",     &NodeInput::closure_time)
-        .def_readwrite("flipped",          &NodeInput::flipped);
+        .def_readwrite("flipped",          &NodeInput::flipped)
+        .def_readwrite("upstream_pipe",    &NodeInput::upstream_pipe);
+
+    py::enum_<FrictionFormula>(m, "FrictionFormula")
+        .value("HazenWilliams", FrictionFormula::HazenWilliams)
+        .value("DarcyWeisbach", FrictionFormula::DarcyWeisbach)
+        .value("ChezyManning",  FrictionFormula::ChezyManning)
+        .export_values();
 
     // ── PipeInput ──────────────────────────────────────────────────────────
     py::class_<PipeInput>(m, "PipeInput",
@@ -457,6 +493,7 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("length",         &PipeInput::length)
         .def_readwrite("diameter",       &PipeInput::diameter)
         .def_readwrite("roughness",      &PipeInput::roughness)
+        .def_readwrite("friction_formula", &PipeInput::friction_formula)
         .def_readwrite("minor_loss",     &PipeInput::minor_loss)
         .def_readwrite("flow_gpm",       &PipeInput::flow_gpm)
         .def_readwrite("wall_thickness", &PipeInput::wall_thickness)
@@ -666,6 +703,40 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def("set_node_head", &MOCSolver::set_node_head,
             py::arg("id"), py::arg("head_ft"),
             "Update a fixed-head boundary node's stored head between runs.")
+        .def("initGrid", &MOCSolver::initGrid,
+            "Initialize the MOC grid and reset running envelopes for step-by-step execution.")
+        .def("stepMOC", &MOCSolver::stepMOC,
+            "Advance the MOC solver by one timestep dt and update every-step running extremes.")
+        .def("set_dt", &MOCSolver::set_dt,
+            py::arg("dt"),
+            "Configure timestep dt (s) for step-by-step execution.")
+        .def("get_dt", &MOCSolver::get_dt,
+            "Return the currently configured timestep dt (s).")
+        .def("capture_step_snapshot",
+            [](const MOCSolver& self) {
+                const StepSnapshot snap = self.capture_step_snapshot();
+                py::dict nodes_out;
+                for (const auto& nd : snap.nodes) {
+                    py::dict d;
+                    d["type"] = nd.type;
+                    d["pressure_psi"] = nd.pressure_psi;
+                    d["upstream_head_ft"] = nd.upstream_head_ft;
+                    d["downstream_head_ft"] = nd.downstream_head_ft;
+                    d["flow_gpm"] = nd.flow_gpm;
+                    d["min_head_ft"] = nd.min_head_ft;
+                    d["max_head_ft"] = nd.max_head_ft;
+                    d["min_pressure_psi"] = nd.min_pressure_psi;
+                    d["max_pressure_psi"] = nd.max_pressure_psi;
+                    d["min_head_time_s"] = nd.min_head_time_s;
+                    d["max_head_time_s"] = nd.max_head_time_s;
+                    nodes_out[nd.id.c_str()] = d;
+                }
+                py::dict out;
+                out["time_s"] = snap.time_s;
+                out["nodes"] = nodes_out;
+                return out;
+            },
+            "Capture current step snapshot including exact every-micro-step running extremes.")
         .def("set_valve_schedule",
             [](MOCSolver& self,
                const std::string& id,

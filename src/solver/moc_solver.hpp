@@ -103,10 +103,14 @@ struct NodeInput {
     double  ramp_time           = 0.0;   // s (VFD pump speed acceleration/deceleration limit, 0 = instant)
     double  specific_speed      = 1800.0;// specific speed (RPM-GPM-ft, e.g., 1800=radial, 3600=mixed, 7500=axial)
 
-    // Valve / Turbine fields
+    // Valve / Turbine / SurgeReliefValve fields
     double  current_setting     = 100.0; // % open (100 = fully open)
     double  diameter            = 8.0;   // inches (valve orifice / turbine runner)
     double  k_open              = 0.0;   // residual fully-open loss K (Valve; 0 = legacy zero loss at 100%)
+    double  set_head            = 0.0;   // ft HGL trigger setpoint for SurgeReliefValve (0 = legacy fallback to head)
+    double  opening_time        = 0.02;  // s, SRV full-stroke opening time (smooth proportional ramp)
+    double  closing_time        = 0.20;  // s, SRV full-stroke closing time (smooth proportional ramp)
+    double  tailwater_depth     = 0.0;   // ft above elevation for terminal Valve outlet (0 = atmosphere)
     double  design_velocity     = 0.0;   // ft/s  (Turbine; computed from design_flow if 0)
     double  air_release_head    = 0.0;   // ft above elevation where AirValve vent is referenced (default = atmosphere)
     double  air_release_diameter = 0.25; // inches (AirValve small-orifice release port)
@@ -122,6 +126,13 @@ struct NodeInput {
     double  loss_coeff_in       = 0.7;   // C_in  orifice discharge coeff for inflow (water entering)
     double  loss_coeff_out      = 0.7;   // C_out orifice discharge coeff for outflow (water leaving)
     bool    flipped             = false; // check valve direction flipped
+    std::string upstream_pipe;           // Optional explicit upstream pipe id for orientation-free inline devices (F5)
+};
+
+enum class FrictionFormula {
+    HazenWilliams = 0, // roughness = Hazen-Williams C (dimensionless)
+    DarcyWeisbach = 1, // roughness = wall roughness epsilon in millifeet (EPANET US units)
+    ChezyManning  = 2, // roughness = Manning n
 };
 
 struct PipeInput {
@@ -131,7 +142,8 @@ struct PipeInput {
 
     double  length           = 100.0;  // ft
     double  diameter         = 8.0;    // inches
-    double  roughness        = 120.0;  // Hazen-Williams C
+    double  roughness        = 120.0;  // H-W C, D-W millifeet, or C-M Manning n
+    FrictionFormula friction_formula = FrictionFormula::HazenWilliams;
     double  minor_loss       = 0.0;    // dimensionless local-loss coefficient K
     double  flow_gpm         = 0.0;    // initial steady-state flow (GPM, + = from→to)
 
@@ -200,7 +212,15 @@ struct SimResults {
     std::unordered_map<std::string, double> pipe_wave_speed_design_fps;
     std::unordered_map<std::string, double> pipe_wave_speed_adjusted_fps;
     std::unordered_map<std::string, double> pipe_distortion_pct;
+    std::unordered_map<std::string, double> pipe_courant_number;
     std::unordered_map<std::string, int>    pipe_num_segments;
+    // Running every-micro-step extremes (tracked inside stepMOC)
+    std::unordered_map<std::string, double> node_min_head_ft;
+    std::unordered_map<std::string, double> node_max_head_ft;
+    std::unordered_map<std::string, double> node_min_pressure_psi;
+    std::unordered_map<std::string, double> node_max_pressure_psi;
+    std::unordered_map<std::string, std::vector<double>> pipe_min_head_ft;
+    std::unordered_map<std::string, std::vector<double>> pipe_max_head_ft;
     // Snapped MOC grid indices for sparse interior DVCM (empty → full interior grid)
     std::unordered_map<std::string, std::vector<int>> pipe_interior_dvcm_grid_indices;
 };
@@ -279,6 +299,11 @@ struct PipeSegmentState {
     int cavity_collapse_count = 0;
     int cavity_consecutive_collapses = 0;
     CavityRegime cavity_regime = CavityRegime::LiquidFull;
+    // Split-column velocities at an active interior DVCM cavity (F3):
+    // V_in feeds C- going upstream; V_out feeds C+ going downstream.
+    bool   split_active = false;
+    double V_in  = 0.0;
+    double V_out = 0.0;
 };
 
 // ── Internal pipe runtime state ──────────────────────────────────────────────
@@ -297,6 +322,8 @@ struct PipeState {
 
     std::vector<double> H;          // head (ft)          [num_nodes]
     std::vector<double> V;          // velocity (ft/s)    [num_nodes]
+    std::vector<double> min_H;      // running min head per grid point (ft) [num_nodes]
+    std::vector<double> max_H;      // running max head per grid point (ft) [num_nodes]
     std::vector<double> V_filtered; // IIR-filtered V for unsteady friction
     std::vector<double> V_prev;     // previous-step V for Vitkovsky dV/dt
     // Vardy-Brown (1995) convolution: weighting function A*·exp(-B*·τ)/√τ written as a
@@ -304,8 +331,9 @@ struct PipeState {
     // and grid point. Built lazily on the first VardyBrownIIR step.
     std::vector<double> vb_decay;   // exp(-(n_k + B*)·Δτ)          [terms]
     std::vector<double> vb_weight;  // m_k·exp(-(n_k + B*)·Δτ/2)     [terms]
-    std::vector<double> vb_y;       // y_k at each grid point        [num_nodes * terms]
+    std::vector<double> vb_y;       // y_k at each grid point (SoA)  [terms * num_nodes]
     std::vector<double> vb_v_last;  // V at the last y_k update      [num_nodes]
+    std::vector<double> vb_dv;      // scratch ΔV = V - vb_v_last    [num_nodes]
     std::vector<double> vb_sum;     // Σ_k y_k at each grid point    [num_nodes]
     double vb_coeff = 0.0;          // B·Δt·16ν/D² : head term = vb_coeff · Σ_k y_k
     // Viscoelastic wall (retarded hoop strain, Kelvin-Voigt elements). Built lazily on the
@@ -328,6 +356,12 @@ struct PipeState {
     std::vector<int> interior_dvcm_indices; // sparse watchpoints; empty → all interior j
 };
 
+// Orientation-free attachment port for inline devices (F5)
+struct DevicePort {
+    int  pipe_idx    = -1;
+    bool is_pipe_end = true; // true: pipe.to_id == node (index N-1, C_P); false: pipe.from_id == node (index 0, C_M)
+};
+
 // ── Internal node runtime state ──────────────────────────────────────────────
 
 struct NodeState {
@@ -335,9 +369,11 @@ struct NodeState {
         double valve_position = 1.0;     // 1.0 = fully open, 0.0 = fully closed
         double valve_velocity = 0.0;     // rate of closure/opening (1/s)
         bool is_closing = false;         // true if closure is in progress
-    // Cavitation scaffolding state (Phase 1; no DVCM physics yet)
+    // True volume-tracking DVCM state (F3)
     bool cavity_active = false;
     double cavity_volume_ft3 = 0.0;
+    double up_cavity_volume_ft3 = 0.0; // Upstream-face vapor cavity volume for 2-port/terminal devices
+    double dn_cavity_volume_ft3 = 0.0; // Downstream-face vapor cavity volume for 2-port devices
     bool cavity_collapsed_this_step = false;
     int cavity_collapse_count = 0;
     int cavity_consecutive_collapses = 0;
@@ -349,6 +385,15 @@ struct NodeState {
     double surge_level_ft   = 0.0;  // Standpipe current water surface (ft)
     double actual_demand    = 0.0;  // GPM  (updated by solver, Junction/OutflowNode)
     double pdd_ref_head_drop_ft = 0.0; // Steady-state (H0 - z) ft for PDD orifice calibration
+    double terminal_valve_k_eq0 = 0.0; // Calibrated open-valve resistance K_eq0 (ft/cfs^2) for 1-in/0-out terminal valves
+    // Running every-micro-step extremes (tracked inside stepMOC)
+    bool   envelope_initialized = false;
+    double min_head_ft = 0.0;
+    double max_head_ft = 0.0;
+    double min_pressure_psi = 0.0;
+    double max_pressure_psi = 0.0;
+    double min_head_time_s = 0.0;
+    double max_head_time_s = 0.0;
     double gas_volume_ft3   = 0.0;  // HydropneumaticTank / AirValve current gas volume (ft³)
     double gas_constant     = 0.0;  // HydropneumaticTank: C = H_g_abs * V_g^n; AirValve: M = H_g_abs * V_g
 
@@ -371,6 +416,10 @@ struct NodeState {
 
     std::vector<int> inflow_pipes;
     std::vector<int> outflow_pipes;
+    // Resolved orientation-free upstream/downstream ports for inline devices (F5)
+    bool       has_resolved_ports = false;
+    DevicePort up_port;
+    DevicePort dn_port;
 };
 
 // ── Main MOC solver class ────────────────────────────────────────────────────
@@ -510,7 +559,7 @@ private:
     CavitationModel cavitation_model_ = CavitationModel::LegacyClamp;
     bool enable_interior_dvcm_ = false;
     int  max_segments_per_pipe_ = 0; // 0 = uncapped; minimum 2 segments enforced in initGrid()
-    double max_wave_speed_distortion_ = -1.0; // fraction |a'-a|/a; <0 disables check
+    double max_wave_speed_distortion_ = 0.05; // fraction |a'-a|/a (5% default warn); <0 disables check
     WaveSpeedDistortionAction wave_speed_distortion_action_ = WaveSpeedDistortionAction::Warn;
     std::string grid_distortion_warning_;
     double usf_tau_ = 0.5;               // s  boundary-layer relaxation time constant
@@ -520,7 +569,7 @@ private:
     //   = 0  :  steady friction only (no USF damping)
     //   > 0  :  user-supplied static value (typical calibrated range: 0.02–0.15)
     double k_Bru_   = -1.0;
-    TransientFrictionModel friction_model_ = TransientFrictionModel::BrunoneIIR;
+    TransientFrictionModel friction_model_ = TransientFrictionModel::VardyBrownIIR;
     bool interpolation_mode_ = false;
 
     // Operational control rules
@@ -548,6 +597,8 @@ private:
     std::vector<ResolvedSchedule> resolved_head_schedules_;
 
     void evaluateControlRules(double t_now);
+    void resolveDevicePorts();
+    double portHeadFt(const DevicePort& dp) const;
 
     double get_node_head_by_idx(int idx) const;
     double get_node_pressure_by_idx(int idx) const;
@@ -581,6 +632,12 @@ private:
     static double viscoelasticShift(const PipeState& ps, int j);
     static void advanceViscoelasticState(PipeState& ps, const std::vector<double>& H_new);
     static double velocityGradientAt(const PipeState& ps, int grid_index, double dx);
+    static double computeDarcyFrictionFactor(
+        const PipeInput& p,
+        double D_ft,
+        double area_ft2,
+        double velocity_fps,
+        double fallback_f = 0.02);
     static double darcyFFromHazenWilliamsAtVelocity(
         const PipeState& ps,
         const PipeInput& p,
