@@ -139,7 +139,28 @@ struct SuterTable {
     double wb[24];
 };
 
-// Radial Flow Pump (Ns ~ 1800) Suter curves
+// Four-quadrant pump Suter characteristic tables (WH(theta), WB(theta)):
+//   theta = atan2(v, alpha) in [0, 2*pi) sampled at 15 deg intervals (24 points):
+//     idx  0 =   0 deg (normal shutoff: alpha=1, v=0)
+//     idx  3 =  45 deg (rated BEP:      alpha=1, v=1 -> WH=0.50, WB=0.50)
+//     idx  6 =  90 deg (locked rotor:   alpha=0, v=1 -> positive-flow head loss WH < 0)
+//     idx 12 = 180 deg (reverse pump:   alpha=-1, v=0)
+//     idx 15 = 225 deg (turbine zone:   alpha=-1, v=-1)
+//
+// Literature lineage (F12):
+//   Modeled after the classic three-specific-speed Suter representation in:
+//     - Wylie & Streeter, "Fluid Transients in Systems" (1993), Table 7-1
+//       (Ns = 1800, 7600, 13500 US [RPM-GPM^0.5-ft^-0.75] == 35, 147, 261 SI),
+//     - Chaudhry, "Applied Hydraulic Transients" (3rd ed., 2014), Appendix B
+//       (Ns = 25, 147, 261 SI), and
+//     - Thorley, "Fluid Transients in Pipeline Systems" (2nd ed., 2004), Ch. 4.
+//   Values below are smooth 24-point representative curves normalized to BEP
+//   (WH = 0.50, WB = 0.50 at 45 deg) with representative shutoff ratios
+//   (1.35 radial, 1.65 mixed, 2.20 axial) and locked-rotor dissipation
+//   WH(90 deg) = -0.25 / -0.20 / -0.15; for project-specific pumps, supply
+//   NodeInput::pump_curve to override the rated normal-zone head curve.
+//
+// Radial Flow Pump (Ns ~ 1800 US / ~35 SI) Suter curves
 const SuterTable SUTER_RADIAL = {
     // WH
     { 1.35, 1.15, 0.85, 0.50, 0.20, -0.05, -0.25, -0.50, -0.80, -1.20, -1.60, -2.00,
@@ -149,7 +170,7 @@ const SuterTable SUTER_RADIAL = {
       -1.35, -1.15, -0.90, -0.50, -0.25, -0.05, 0.10, 0.20, 0.25, 0.30, 0.32, 0.34 }
 };
 
-// Mixed Flow Pump (Ns ~ 3600) Suter curves
+// Mixed Flow Pump (Ns ~ 3600 US / ~70 SI) Suter curves
 const SuterTable SUTER_MIXED = {
     // WH
     { 1.65, 1.40, 1.00, 0.50, 0.20, -0.05, -0.20, -0.45, -0.75, -1.10, -1.45, -1.80,
@@ -159,7 +180,7 @@ const SuterTable SUTER_MIXED = {
       -1.25, -1.05, -0.80, -0.50, -0.25, -0.05, 0.12, 0.25, 0.35, 0.42, 0.48, 0.52 }
 };
 
-// Axial Flow Pump (Ns ~ 7500) Suter curves
+// Axial Flow Pump (Ns ~ 7500 US / ~145 SI) Suter curves
 const SuterTable SUTER_AXIAL = {
     // WH
     { 2.20, 1.80, 1.20, 0.50, 0.15, -0.05, -0.15, -0.35, -0.65, -0.95, -1.25, -1.55,
