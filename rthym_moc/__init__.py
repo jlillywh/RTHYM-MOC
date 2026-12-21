@@ -94,6 +94,13 @@ from .report import (
     summarize_study,
     summarize_study_si,
 )
+from .scenarios import (
+    ScenarioStudy,
+    compare_scenarios,
+    export_scenario_comparison_csv,
+    export_scenario_comparison_json,
+    format_scenario_comparison,
+)
 from .units import (
     DEFAULT_P_VAPOR_KPA,
     FT2_TO_M2,
@@ -256,6 +263,7 @@ __all__ = [
     "NodeInput",
     "PipeInput",
     "PipeNetwork",
+    "ScenarioStudy",
     "SplitPipeAtChainageResult",
     "TransientFrictionModel",
     "ValveCurve",
@@ -266,6 +274,7 @@ __all__ = [
     "attach_air_valve_at_chainage",
     "attach_air_valve_at_survey_high_point",
     "cavitation_summary",
+    "compare_scenarios",
     "control_rule_si",
     "convert_demand_schedule_si",
     "convert_head_schedule_si",
@@ -274,6 +283,8 @@ __all__ = [
     "elevation_at_chainage_ft",
     "evaluate_check_valve_vr",
     "evaluate_valve_tau",
+    "export_scenario_comparison_csv",
+    "export_scenario_comparison_json",
     "export_study_csv",
     "export_study_csv_si",
     "export_study_json",
@@ -281,6 +292,7 @@ __all__ = [
     "flow_m3s_to_gpm",
     "format_acceptance_report",
     "format_grid_report",
+    "format_scenario_comparison",
     "format_study_table",
     "format_study_table_si",
     "get_node_head_si",

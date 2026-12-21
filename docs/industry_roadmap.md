@@ -128,7 +128,7 @@ much more usable for engineering studies and client-facing work.
 ### 6. Scenario comparison workflow
 
 - Priority: `P1`
-- Status: `Not started`
+- Status: `Done`
 - Why it matters: surge work is usually comparative, not single-run.
 - Deliverables:
   - define a lightweight scenario container or comparison helper API
@@ -137,11 +137,14 @@ much more usable for engineering studies and client-facing work.
 - Exit criteria:
   - common “base vs protected” and “option A vs option B” studies are concise
     and repeatable
+- Progress (2026-12):
+  - `rthym_moc.scenarios`: `ScenarioStudy`, `compare_scenarios`, `format_scenario_comparison`, `export_scenario_comparison_csv`, `export_scenario_comparison_json` (US + SI, raw results or `StudySummary`, baseline deltas, integrated `run_acceptance_checks`)
+  - `examples/scenario_comparison_study.py` + `tests/test_scenario_comparison.py`
 
 ### 7. Automated engineering acceptance checks
 
 - Priority: `P1`
-- Status: `Not started`
+- Status: `Done`
 - Why it matters: practical studies often reduce to questions like “did any
   node exceed the pressure limit?”
 - Deliverables:
@@ -151,6 +154,8 @@ much more usable for engineering studies and client-facing work.
 - Exit criteria:
   - engineers can script pass/fail design screening without manually inspecting
     every trace
+- Progress (2026-12):
+  - `rthym_moc.acceptance`: `run_acceptance_checks`, `format_acceptance_report`, `CheckResults`, `ViolationDetail` (auto-detecting US psi vs SI kPa)
 
 ## P2: Broader Model Scope and Differentiation
 
