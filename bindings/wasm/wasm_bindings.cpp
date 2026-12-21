@@ -197,6 +197,11 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("ramp_time",        &NodeInput::ramp_time)
         .property("specific_speed",   &NodeInput::specific_speed);
 
+    enum_<FrictionFormula>("FrictionFormula")
+        .value("HazenWilliams", FrictionFormula::HazenWilliams)
+        .value("DarcyWeisbach", FrictionFormula::DarcyWeisbach)
+        .value("ChezyManning", FrictionFormula::ChezyManning);
+
     class_<PipeInput>("PipeInput")
         .constructor<>()
         .property("id", &PipeInput::id)
@@ -205,6 +210,7 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("length", &PipeInput::length)
         .property("diameter", &PipeInput::diameter)
         .property("roughness", &PipeInput::roughness)
+        .property("friction_formula", &PipeInput::friction_formula)
         .property("minor_loss", &PipeInput::minor_loss)
         .property("flow_gpm", &PipeInput::flow_gpm)
         .property("wall_thickness", &PipeInput::wall_thickness)

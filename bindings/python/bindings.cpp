@@ -417,6 +417,12 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("closure_time",     &NodeInput::closure_time)
         .def_readwrite("flipped",          &NodeInput::flipped);
 
+    py::enum_<FrictionFormula>(m, "FrictionFormula")
+        .value("HazenWilliams", FrictionFormula::HazenWilliams)
+        .value("DarcyWeisbach", FrictionFormula::DarcyWeisbach)
+        .value("ChezyManning",  FrictionFormula::ChezyManning)
+        .export_values();
+
     // ── PipeInput ──────────────────────────────────────────────────────────
     py::class_<PipeInput>(m, "PipeInput",
         R"pbdoc(
@@ -457,6 +463,7 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("length",         &PipeInput::length)
         .def_readwrite("diameter",       &PipeInput::diameter)
         .def_readwrite("roughness",      &PipeInput::roughness)
+        .def_readwrite("friction_formula", &PipeInput::friction_formula)
         .def_readwrite("minor_loss",     &PipeInput::minor_loss)
         .def_readwrite("flow_gpm",       &PipeInput::flow_gpm)
         .def_readwrite("wall_thickness", &PipeInput::wall_thickness)

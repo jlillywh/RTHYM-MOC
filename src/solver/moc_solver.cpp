@@ -817,31 +817,24 @@ void MOCSolver::initGrid() {
         ps.num_nodes = num_segs + 1;
         ps.k_minor   = std::max(0.0, p.minor_loss) / num_segs;
 
-        // ── Darcy-Weisbach friction factor from Hazen-Williams ─────────────
-        // Hf = 10.44 · L · Q^1.852 / (C^1.852 · D_in^4.871)  [all US units]
+        // ── Steady Darcy-Weisbach friction factor (H-W, D-W, or C-M) ──────
         const double Q_cfs     = flow_gpm_sanitized * GPM_TO_CFS;
         const double vel_init  = (ps.area > 1e-9) ? Q_cfs / ps.area : 0.0;
-        double Hf_pipe_hw = 0.0;
-        if (std::abs(flow_gpm_sanitized) > 1e-4) {
-            Hf_pipe_hw = (10.44 * p.length * std::pow(std::abs(flow_gpm_sanitized), 1.852))
-                       / (std::pow(p.roughness, 1.852) * std::pow(d_in, 4.871));
-        }
-        double f_calc = 0.02;
-        if (std::abs(vel_init) > 1e-4) {
-            // Keep the design-flow HW head loss already computed above; recomputing
-            // f from |V| inside darcyFFromHazenWilliamsAtVelocity can diverge on
-            // MSVC when Q_gpm is back-calculated from grid velocity.
-            f_calc = (Hf_pipe_hw * ps.D * 2.0 * G_FT_S2)
-                   / (p.length * vel_init * vel_init);
-        }
+        const double f_calc    = computeDarcyFrictionFactor(p, ps.D, ps.area, vel_init, 0.02);
         ps.f = std::max(0.001, std::min(f_calc, 0.5));
-        {
+        double Hf_pipe_fric = 0.0;
+        if (std::abs(vel_init) > 1e-4) {
+            Hf_pipe_fric = ps.f * (p.length / ps.D) * (vel_init * vel_init) / (2.0 * G_FT_S2);
+        }
+        if (p.friction_formula == FrictionFormula::HazenWilliams) {
             const double safe_c = std::max(p.roughness, 1e-4);
             ps.hw_f_coeff = (10.44 * ps.D * 2.0 * G_FT_S2 * std::pow(ps.area / GPM_TO_CFS, 1.852))
                           / (std::pow(safe_c, 1.852) * std::pow(d_in, 4.871));
+        } else {
+            ps.hw_f_coeff = 0.0;
         }
         const double Hf_minor = std::max(0.0, p.minor_loss) * vel_init * vel_init / (2.0 * G_FT_S2);
-        const double Hf_pipe = Hf_pipe_hw + Hf_minor;
+        const double Hf_pipe = Hf_pipe_fric + Hf_minor;
 
         // ── Initial heads at pipe endpoints ───────────────────────────────
         double H_from = 100.0, H_to = 100.0;
@@ -2928,6 +2921,20 @@ void MOCSolver::stepMOC() {
         }
     }
 
+    // Per-micro-step non-finite guard (F2): abort immediately rather than returning NaN/Inf.
+    for (int i = 0; i < num_pipes; ++i) {
+        const auto& ps = pipes_[i];
+        for (int j = 0; j < ps.num_nodes; ++j) {
+            if (!std::isfinite(ps.H[j]) || !std::isfinite(ps.V[j])) {
+                throw std::runtime_error(
+                    "Non-physical state: non-finite head or velocity on pipe '" +
+                    pipe_inputs_[i].id + "' at grid index " + std::to_string(j) +
+                    " (t=" + std::to_string(t_now_ + dt_) + " s)."
+                );
+            }
+        }
+    }
+
     t_now_ += dt_;
 }
 
@@ -3147,6 +3154,81 @@ double MOCSolver::pipeGridVaporHeadFt(const PipeState& ps, int grid_index) const
     return pipeGridElevationFt(ps, grid_index) + p_vapor_;
 }
 
+double MOCSolver::computeDarcyFrictionFactor(
+    const PipeInput& p,
+    double D_ft,
+    double area_ft2,
+    double velocity_fps,
+    double fallback_f) {
+    const double d_in = std::max(p.diameter, 1e-2);
+    if (p.friction_formula == FrictionFormula::HazenWilliams) {
+        if (!std::isfinite(p.roughness) || p.roughness <= 0.0) {
+            throw std::invalid_argument(
+                "Pipe '" + p.id + "' has invalid Hazen-Williams roughness (" +
+                std::to_string(p.roughness) + "): must be > 0."
+            );
+        }
+        const double vel = std::abs(velocity_fps);
+        if (vel < 1e-4) {
+            return std::max(0.001, std::min(fallback_f, 0.5));
+        }
+        const double Q_gpm = vel * area_ft2 / GPM_TO_CFS;
+        const double Hf_hw = (10.44 * p.length * std::pow(Q_gpm, 1.852))
+                           / (std::pow(p.roughness, 1.852) * std::pow(d_in, 4.871));
+        const double f_calc = (Hf_hw * D_ft * 2.0 * G_FT_S2) / (p.length * vel * vel);
+        return std::max(0.001, std::min(f_calc, 0.5));
+    }
+    if (p.friction_formula == FrictionFormula::DarcyWeisbach) {
+        if (!std::isfinite(p.roughness) || p.roughness < 0.0) {
+            throw std::invalid_argument(
+                "Pipe '" + p.id + "' has invalid Darcy-Weisbach roughness (" +
+                std::to_string(p.roughness) + " millifeet): must be >= 0."
+            );
+        }
+        // EPANET 2.2 US units: roughness is wall roughness in millifeet; nu = 1.1e-5 ft^2/s.
+        constexpr double EPANET_NU_FT2_S = 1.1e-5;
+        const double vel = std::abs(velocity_fps) > 1e-4 ? std::abs(velocity_fps) : 3.0;
+        const double rel_rough = (p.roughness / 1000.0) / D_ft;
+        const double re = (vel * D_ft) / EPANET_NU_FT2_S;
+        double f_calc;
+        if (re <= 1e-9) {
+            f_calc = fallback_f;
+        } else if (re < 2000.0) {
+            f_calc = 64.0 / re;
+        } else if (re > 4000.0) {
+            const double term = std::log10(rel_rough / 3.7 + 5.74 / std::pow(re, 0.9));
+            f_calc = 0.25 / (term * term);
+        } else {
+            // EPANET 2.2 Dunlop (1991) cubic transition between Re 2000 and 4000.
+            const double y2 = rel_rough / 3.7 + 5.74 / std::pow(4000.0, 0.9);
+            const double y3 = -0.86859 * std::log(y2);
+            const double fa = 1.0 / (y3 * y3);
+            const double fb = (2.0 - 0.00514215 / (y2 * y3)) * fa;
+            const double r = re / 2000.0;
+            const double x1 = 7.0 * fa - fb;
+            const double x2 = 0.128 - 17.0 * fa + 2.5 * fb;
+            const double x3 = -0.128 + 13.0 * fa - 2.0 * fb;
+            const double x4 = r * (0.032 - 3.0 * fa + 0.5 * fb);
+            f_calc = x1 + r * (x2 + r * (x3 + x4));
+        }
+        return std::max(0.001, std::min(f_calc, 0.5));
+    }
+    if (p.friction_formula == FrictionFormula::ChezyManning) {
+        if (!std::isfinite(p.roughness) || p.roughness <= 0.0) {
+            throw std::invalid_argument(
+                "Pipe '" + p.id + "' has invalid Chezy-Manning roughness (" +
+                std::to_string(p.roughness) + "): Manning n must be > 0."
+            );
+        }
+        // EPANET 2.2 US units: Hf = 4.66 * n^2 * L * Q_cfs^2 / D_ft^(16/3).
+        const double f_calc =
+            (4.66 * p.roughness * p.roughness * area_ft2 * area_ft2 * 2.0 * G_FT_S2)
+            / std::pow(D_ft, 13.0 / 3.0);
+        return std::max(0.001, std::min(f_calc, 0.5));
+    }
+    throw std::invalid_argument("Unsupported friction_formula on pipe '" + p.id + "'.");
+}
+
 double MOCSolver::darcyFFromHazenWilliamsAtVelocity(
     const PipeState& ps,
     const PipeInput& p,
@@ -3178,7 +3260,11 @@ double MOCSolver::steadyFrictionResistance(
     double velocity_fps) const {
     double f_eff = ps.f;
     if (friction_model_ == TransientFrictionModel::QuasiSteady) {
-        f_eff = darcyFFromHazenWilliamsAtVelocity(ps, p, velocity_fps, ps.f);
+        if (p.friction_formula == FrictionFormula::HazenWilliams) {
+            f_eff = darcyFFromHazenWilliamsAtVelocity(ps, p, velocity_fps, ps.f);
+        } else {
+            f_eff = computeDarcyFrictionFactor(p, ps.D, ps.area, velocity_fps, ps.f);
+        }
     }
     return (f_eff * dx / ps.D + ps.k_minor) / (2.0 * G_FT_S2);
 }

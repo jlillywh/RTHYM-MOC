@@ -124,6 +124,12 @@ struct NodeInput {
     bool    flipped             = false; // check valve direction flipped
 };
 
+enum class FrictionFormula {
+    HazenWilliams = 0, // roughness = Hazen-Williams C (dimensionless)
+    DarcyWeisbach = 1, // roughness = wall roughness epsilon in millifeet (EPANET US units)
+    ChezyManning  = 2, // roughness = Manning n
+};
+
 struct PipeInput {
     std::string id;
     std::string from_node;   // upstream node id
@@ -131,7 +137,8 @@ struct PipeInput {
 
     double  length           = 100.0;  // ft
     double  diameter         = 8.0;    // inches
-    double  roughness        = 120.0;  // Hazen-Williams C
+    double  roughness        = 120.0;  // H-W C, D-W millifeet, or C-M Manning n
+    FrictionFormula friction_formula = FrictionFormula::HazenWilliams;
     double  minor_loss       = 0.0;    // dimensionless local-loss coefficient K
     double  flow_gpm         = 0.0;    // initial steady-state flow (GPM, + = from→to)
 
@@ -581,6 +588,12 @@ private:
     static double viscoelasticShift(const PipeState& ps, int j);
     static void advanceViscoelasticState(PipeState& ps, const std::vector<double>& H_new);
     static double velocityGradientAt(const PipeState& ps, int grid_index, double dx);
+    static double computeDarcyFrictionFactor(
+        const PipeInput& p,
+        double D_ft,
+        double area_ft2,
+        double velocity_fps,
+        double fallback_f = 0.02);
     static double darcyFFromHazenWilliamsAtVelocity(
         const PipeState& ps,
         const PipeInput& p,
