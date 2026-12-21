@@ -115,11 +115,14 @@ def test_dvcm_junction_collapse_sets_single_step_flag_and_count() -> None:
 
     flagged_steps = np.flatnonzero(collapse_flag)
 
-    assert flagged_steps.size == 1
-    collapse_idx = int(flagged_steps[0])
-    assert active[collapse_idx - 1] == 1
-    assert active[collapse_idx] == 0
-    assert int(collapse_count[collapse_idx]) == 1
+    # Under physical VardyBrownIIR damping, the collapse spike reflects off R1/R2 and
+    # may open a textbook secondary rebound cavity before collapsing again.
+    assert flagged_steps.size >= 1
+    for event_num, collapse_idx in enumerate(flagged_steps, start=1):
+        idx = int(collapse_idx)
+        assert active[idx - 1] == 1
+        assert active[idx] == 0
+        assert int(collapse_count[idx]) == event_num
     assert np.all(np.diff(collapse_count) >= 0)
     assert int(collapse_count[-1]) == int(collapse_flag.sum())
 

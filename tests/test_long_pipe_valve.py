@@ -198,8 +198,13 @@ def _build_and_run():
     )
     solver.set_valve_schedule("Valve_B", shifted_sched)
 
-    # ── Run – dynamic Vardy-Brown USF is on by default (k_bru=-1) ─────────
-    results = solver.run(total_time=_SIM_TIME, dt=_DT)
+    # Cross-engine parity against the legacy JS reference (which used BrunoneIIR);
+    # see test_vardy_brown_obeys_analytical_joukowsky_bound below for default VardyBrownIIR.
+    results = solver.run(
+        total_time=_SIM_TIME,
+        dt=_DT,
+        friction_model=rthym_moc.TransientFrictionModel.BrunoneIIR,
+    )
     return results
 
 
@@ -377,6 +382,53 @@ def test_time_series_valve_flow():
     print(f"\n[Trace Pipe_3 Q]  RMS={rms:.3f} GPM  tol={TRACE_GPM_TOL_RMS} GPM")
     assert rms <= TRACE_GPM_TOL_RMS, (
         f"Pipe_3 pre-closure flow trace RMS={rms:.3f} GPM > tol={TRACE_GPM_TOL_RMS}")
+
+
+def test_vardy_brown_obeys_analytical_joukowsky_bound():
+    """Default VardyBrownIIR respects the exact Wylie & Streeter (1993) Eq. 1-4 Joukowsky envelope.
+
+    For H_A = 100 ft (43.30 psi), a = 746.67 ft/s, D = 36 in (A = 7.0686 ft^2), Q0 = 544.84 gpm
+    (V0 = 0.1717 ft/s): dH_J = a * V0 / g = 3.985 ft (1.726 psi), so Valve_B peak pressure is
+    bounded tightly by 43.30 +/- 1.73 = [41.57, 45.03] psi (unlike deprecated BrunoneIIR, which
+    overshot to 48.47 psi).
+    """
+    solver = rthym_moc.MOCSolver()
+    solver.add_node(_make_node("PressureBoundary_A", "PressureBoundary", elevation=0.0, head=100.0))
+    solver.add_node(_make_node("Junction_A", "Junction", elevation=66.0, head=100.0))
+    solver.add_node(_make_node("Junction_B", "Junction", elevation=76.0, head=100.0))
+    solver.add_node(_make_node("Valve_B", "Valve", elevation=0.0, diameter=8.0, current_setting=5.0))
+    solver.add_node(_make_node("Junction_C", "Junction", elevation=0.0, head=25.0))
+    solver.add_node(_make_node("PressureBoundary_B", "PressureBoundary", elevation=0.0, head=25.0))
+    pipe_defaults = dict(
+        diameter=_D_PIPE_IN,
+        roughness=150.0,
+        flow_gpm=REF_Q0_GPM,
+        wall_thickness=_WALL_THICK,
+        youngs_modulus=_E_PIPE_PSI,
+        poissons_ratio=0.3,
+    )
+    solver.add_pipe(_make_pipe("Pipe_1", "PressureBoundary_A", "Junction_A", 1000.0, **pipe_defaults))
+    solver.add_pipe(_make_pipe("Pipe_2", "Junction_A", "Junction_B", 1000.0, **pipe_defaults))
+    solver.add_pipe(_make_pipe("Pipe_3", "Junction_B", "Valve_B", 1000.0, **pipe_defaults))
+    solver.add_pipe(_make_pipe("Pipe_4", "Valve_B", "Junction_C", 500.0, **pipe_defaults))
+    solver.add_pipe(_make_pipe("Pipe_5", "Junction_C", "PressureBoundary_B", 500.0, **pipe_defaults))
+    shifted_sched = (
+        [(0.0, _INIT_PCT), (_CLOSURE_START_SIM - _DT, _INIT_PCT)]
+        + [(t + _WARMUP_S, pct) for t, pct in REF_VALVE_SCHED[1:]]
+    )
+    solver.set_valve_schedule("Valve_B", shifted_sched)
+    res = solver.run(total_time=_SIM_TIME, dt=_DT)
+    sim_t = np.asarray(res["time"]) - _WARMUP_S
+    w = (sim_t >= 0.0) & (sim_t <= 172.0)
+    vp = np.asarray(res["node_pressure"]["Valve_B"])[w]
+
+    area_ft2 = math.pi * (_D_PIPE_IN / 12.0) ** 2 / 4.0
+    v0_fps = (REF_Q0_GPM * rthym_moc.GPM_TO_CFS) / area_ft2
+    dh_jouk_psi = (_A_CHECK * v0_fps / rthym_moc.G_FT_S2) / rthym_moc.PSI_TO_FT
+    p0_psi = 100.0 / rthym_moc.PSI_TO_FT
+
+    assert abs(float(vp.max()) - (p0_psi + dh_jouk_psi)) <= 0.15
+    assert abs(float(vp.min()) - (p0_psi - dh_jouk_psi)) <= 0.15
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

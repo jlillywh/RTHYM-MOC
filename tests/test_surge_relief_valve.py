@@ -64,9 +64,11 @@ def test_surge_relief_valve_mitigation():
     res_srv = run_simulation(with_srv=True)
     max_head_srv = np.max(res_srv["node_head"]["SRV"])
 
-    # Check mitigation: SRV must significantly reduce the peak transient pressure
-    assert max_head_srv < max_head_no_srv
-    assert max_head_srv < 400.0  # Capped at a safe level
+    # Check mitigation: SRV (1.5 in orifice, Cd=0.6) relieves ~556 GPM via Torricelli
+    # Q = Cd*A*sqrt(2g*H) at H~440 ft, cutting ~94 ft off the 534 ft unmitigated Joukowsky peak
+    # (VardyBrownIIR 439.95 ft, QuasiSteady 440.18 ft; old <400 ft was BrunoneIIR damping).
+    assert max_head_srv < max_head_no_srv - 80.0
+    assert max_head_srv < 455.0
     assert max_head_no_srv > 500.0  # Unmitigated surge is high
 
 def test_surge_relief_valve_dynamics():

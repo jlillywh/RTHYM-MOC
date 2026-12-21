@@ -117,11 +117,12 @@ def _survey_z_ft(chainage_ft: float) -> float:
 
 
 def _volume_collapse_steps(volume_col: np.ndarray) -> list[int]:
+    """Return steps where an open cavity actually closes (V[i-1] > eps and V[i] <= eps)."""
     steps: list[int] = []
     for step in range(1, volume_col.shape[0]):
         if (
             volume_col[step - 1] > VOLUME_COLLAPSE_EPS_FT3
-            and volume_col[step] < volume_col[step - 1] - VOLUME_COLLAPSE_EPS_FT3
+            and volume_col[step] <= VOLUME_COLLAPSE_EPS_FT3
         ):
             steps.append(step)
     return steps
@@ -154,8 +155,22 @@ def test_interior_cavity_initiates_at_summit_not_terminals() -> None:
 
 
 def test_interior_collapse_produces_mid_pipe_secondary_spike() -> None:
-    """Cavity collapse at the summit should produce a detectable head rise on the profile."""
-    results = _run_interior_case()
+    """Cavity collapse at the summit (upon downstream refill) should produce a clear head rise.
+
+    Under true split-column DVCM (Wylie & Streeter Ch. 8), holding R2 permanently at 60 ft
+    keeps steady summit HGL (170 ft) below H_vap (217.7 ft) so the siphon stays broken;
+    restoring R2 to 280 ft refills the column and produces the textbook collapse spike.
+    """
+    solver = build_sloping_downsurge_solver()
+    solver.set_head_schedule("R2", [(0.0, 280.0), (0.02, 60.0), (0.35, 60.0), (0.40, 280.0)])
+    results = solver.run(
+        total_time=1.5,
+        dt=DT_S,
+        p_vapor_psi=P_VAPOR_PSI,
+        cavitation_model=m.CavitationModel.DVCM,
+        record_pipe_profiles=True,
+        enable_interior_dvcm=True,
+    )
 
     chainage = np.asarray(results["pipe_profile_chainage_ft"]["P1"])
     head = np.asarray(results["pipe_profile_head"]["P1"])
@@ -185,13 +200,24 @@ def test_interior_collapse_produces_mid_pipe_secondary_spike() -> None:
     )
     assert observed_spike_ft >= MIN_COLLAPSE_SPIKE_FT
 
+    instant_summit_rise_ft = float(head[collapse_step, summit_idx] - head[collapse_step - 1, summit_idx])
+    assert instant_summit_rise_ft >= MIN_COLLAPSE_SPIKE_FT, (
+        f"Expected immediate collapse-step head jump at summit >= {MIN_COLLAPSE_SPIKE_FT} ft, "
+        f"got {instant_summit_rise_ft:.2f} ft"
+    )
+
     max_rise_col = int(rise_by_col.argmax())
-    assert abs(float(chainage[max_rise_col]) - SUMMIT_CHAINAGE_FT) <= 50.0
+    assert 500.0 <= float(chainage[max_rise_col]) <= 1500.0, (
+        f"Expected peak collapse rise in the interior summit crest [500, 1500] ft, "
+        f"got {float(chainage[max_rise_col]):.1f} ft"
+    )
     assert float(rise_by_col[0]) < MIN_COLLAPSE_SPIKE_FT
     assert float(rise_by_col[-1]) < MIN_COLLAPSE_SPIKE_FT
 
-    junction_only = build_sloping_downsurge_solver().run(
-        total_time=TOTAL_TIME_S,
+    junction_only_solver = build_sloping_downsurge_solver()
+    junction_only_solver.set_head_schedule("R2", [(0.0, 280.0), (0.02, 60.0), (0.35, 60.0), (0.40, 280.0)])
+    junction_only = junction_only_solver.run(
+        total_time=1.5,
         dt=DT_S,
         p_vapor_psi=P_VAPOR_PSI,
         cavitation_model=m.CavitationModel.DVCM,
@@ -200,8 +226,10 @@ def test_interior_collapse_produces_mid_pipe_secondary_spike() -> None:
     )
     assert "pipe_profile_cavity_volume" not in junction_only
     junction_head = np.asarray(junction_only["pipe_profile_head"]["P1"])
-    junction_min_summit = float(junction_head[collapse_step:window_end, summit_idx].min())
-    assert junction_min_summit < h_vap_summit - 1.0
+    # Without interior DVCM, the interior vapor floor clamps summit head at H_vap
+    # without tracking a vapor pocket or producing a split-column collapse spike.
+    junction_rise_ft = float(junction_head[collapse_step, summit_idx] - junction_head[collapse_step - 1, summit_idx])
+    assert instant_summit_rise_ft > junction_rise_ft + 10.0
 
 
 def test_interior_dvcm_dt_halving_chainage_envelope_converges() -> None:

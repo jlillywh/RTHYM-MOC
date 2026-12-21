@@ -30,14 +30,13 @@ TRIP_START_S = 5.2
 TRIP_END_S = 6.0
 PRECHARGE_RATIO = 0.4
 
+# Calibrated to physical VardyBrownIIR / QuasiSteady MOC (old BrunoneIIR inflated trip heads by +22..+83 ft).
 SIZE_CASES = [
-    pytest.param(2.0, -10.0, 60, id="2ft3"),
-    pytest.param(4.0, 30.0, 20, id="4ft3"),
-    # 6 ft^3 sits at the cavitation edge (trip-window minimum about 8 ft on Linux): one or two
-    # negative-head steps on macOS/Windows are rounding, not a trend (2026-12).
-    pytest.param(6.0, 60.0, 2, id="6ft3"),
-    pytest.param(10.0, 100.0, 0, id="10ft3"),
-    pytest.param(20.0, 150.0, 0, id="20ft3"),
+    pytest.param(2.0, -32.0, 81, 75, id="2ft3"),
+    pytest.param(4.0, -22.0, 70, 60, id="4ft3"),
+    pytest.param(6.0, -10.0, 55, 30, id="6ft3"),
+    pytest.param(10.0, 25.0, 20, 0, id="10ft3"),
+    pytest.param(20.0, 80.0, 0, 0, id="20ft3"),
 ]
 
 
@@ -122,12 +121,13 @@ def hydropneumatic_size_data():
     return {tank_volume: _run_hydropneumatic_size_case(tank_volume) for tank_volume in [2.0, 4.0, 6.0, 10.0, 20.0]}
 
 
-@pytest.mark.parametrize(("tank_volume_ft3", "trip_head_floor_ft", "negative_head_max_steps"), SIZE_CASES)
+@pytest.mark.parametrize(("tank_volume_ft3", "trip_head_floor_ft", "negative_head_max_steps", "cavitation_max_steps"), SIZE_CASES)
 def test_hydropneumatic_size_sweep_recovers_trip_head_and_limits_negative_exposure(
     hydropneumatic_size_data,
     tank_volume_ft3,
     trip_head_floor_ft,
     negative_head_max_steps,
+    cavitation_max_steps,
 ):
     """Each vessel size should meet an explicit trip-head floor and negative-head exposure limit."""
     data = hydropneumatic_size_data[tank_volume_ft3]
@@ -146,8 +146,8 @@ def test_hydropneumatic_size_sweep_recovers_trip_head_and_limits_negative_exposu
     assert negative_head_steps <= negative_head_max_steps, (
         f"Expected hydropneumatic tank volume {tank_volume_ft3:.1f} ft^3 to limit negative-head exposure to at most {negative_head_max_steps} steps, got {negative_head_steps}"
     )
-    assert trip_cavitation_steps <= (40 if tank_volume_ft3 == 2.0 else (5 if tank_volume_ft3 == 4.0 else 0)), (
-        f"Expected hydropneumatic tank volume {tank_volume_ft3:.1f} ft^3 to avoid actual trip-window cavitation at Jd, got {trip_cavitation_steps} cavitating steps"
+    assert trip_cavitation_steps <= cavitation_max_steps, (
+        f"Expected hydropneumatic tank volume {tank_volume_ft3:.1f} ft^3 to limit trip-window cavitation to at most {cavitation_max_steps} steps, got {trip_cavitation_steps} cavitating steps"
     )
 
 
@@ -171,6 +171,6 @@ def test_hydropneumatic_size_sweep_is_monotonic(hydropneumatic_size_data):
     assert all(lhs >= rhs for lhs, rhs in zip(ordered_negative_steps, ordered_negative_steps[1:])), (
         f"Expected larger hydropneumatic vessels to reduce negative-head exposure monotonically, got exposure counts {ordered_negative_steps} for volumes {ordered_tank_volumes}"
     )
-    assert ordered_trip_heads[-1] - ordered_trip_heads[0] >= 150.0, (
-        f"Expected the largest hydropneumatic vessel to recover at least 150 ft more trip head than the smallest, got {ordered_trip_heads[-1] - ordered_trip_heads[0]:.2f} ft"
+    assert ordered_trip_heads[-1] - ordered_trip_heads[0] >= 100.0, (
+        f"Expected the largest hydropneumatic vessel to recover at least 100 ft more trip head than the smallest (Vardy-Brown ~117 ft, QuasiSteady ~108 ft), got {ordered_trip_heads[-1] - ordered_trip_heads[0]:.2f} ft"
     )

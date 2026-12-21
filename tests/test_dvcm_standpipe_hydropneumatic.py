@@ -152,7 +152,7 @@ def _build_hydropneumatic_solver() -> rthym_moc.MOCSolver:
     ps = rthym_moc.PipeInput()
     ps.id = "Ps"
     ps.from_node = "Rlow"
-    ps.to_node = "PumpIn"
+    ps.to_node = "Pump_A"
     ps.length = 500.0
     ps.diameter = 12.0
     ps.roughness = 130.0
@@ -186,7 +186,6 @@ def _build_hydropneumatic_solver() -> rthym_moc.MOCSolver:
     pmain.flow_gpm = 800.0
 
     solver.add_node(rlow)
-    solver.add_node(pumpin)
     solver.add_node(pump)
     solver.add_node(jd)
     solver.add_node(hpt)
@@ -221,7 +220,7 @@ def test_dvcm_hydropneumatic_regression() -> None:
 
     np.testing.assert_allclose(res_legacy["time"], res_dvcm["time"], rtol=0.0, atol=0.0)
     for key in ("node_head", "node_pressure", "node_cavitation"):
-        for node_id in ("Rlow", "PumpIn", "Pump_A", "Jd", "HPT1", "Rhigh"):
+        for node_id in ("Rlow", "Pump_A", "Jd", "HPT1", "Rhigh"):
             np.testing.assert_allclose(
                 res_legacy[key][node_id],
                 res_dvcm[key][node_id],

@@ -403,8 +403,15 @@ def test_control_rule_si_threshold_pressure_triggers_like_us_rule():
         target_pct=0.0,
     )
 
-    assert abs(_run_with_rule(us_rule)["pipe_flow_gpm"]["P1"][-1]) < 1.0
-    assert abs(_run_with_rule(si_rule)["pipe_flow_gpm"]["P1"][-1]) < 1.0
+    res_us = _run_with_rule(us_rule)
+    res_si = _run_with_rule(si_rule)
+    assert res_us["valve_setting"]["V1"][-1] < 1.0
+    assert res_si["valve_setting"]["V1"][-1] < 1.0
+    # Period-averaged over one acoustic cycle 4L/a (200 ft at 3333.33 ft/s = 0.24 s = 24 steps;
+    # at 5000 ft/s = 0.16 s = 16 steps; LCM = 48 steps = 0.48 s covers integer periods of both).
+    assert abs(float(res_us["pipe_flow_gpm"]["P1"][-48:].mean())) < 1.0
+    assert abs(float(res_si["pipe_flow_gpm"]["P1"][-48:].mean())) < 1.0
+    assert np.allclose(res_us["pipe_flow_gpm"]["P1"], res_si["pipe_flow_gpm"]["P1"], rtol=1e-4, atol=1e-3)
 
 
 def test_convert_head_schedule_si():
