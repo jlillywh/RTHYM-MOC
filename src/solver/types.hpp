@@ -36,6 +36,12 @@ struct NodeStepSnapshot {
     std::optional<double> air_cumulative_loss_gal;
     std::optional<double> tank_flow_gpm;
     std::optional<double> valve_position;
+    double min_head_ft = 0.0;
+    double max_head_ft = 0.0;
+    double min_pressure_psi = 0.0;
+    double max_pressure_psi = 0.0;
+    double min_head_time_s = 0.0;
+    double max_head_time_s = 0.0;
 };
 
 struct LinkStepSnapshot {

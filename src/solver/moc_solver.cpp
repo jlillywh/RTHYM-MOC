@@ -242,7 +242,7 @@ void MOCSolver::set_wave_speed_distortion_action(WaveSpeedDistortionAction actio
 
 void MOCSolver::enforceWaveSpeedDistortionPolicy() {
     grid_distortion_warning_.clear();
-    if (interpolation_mode_ || max_wave_speed_distortion_ < 0.0) {
+    if (max_wave_speed_distortion_ < 0.0) {
         return;
     }
 
@@ -317,6 +317,7 @@ void MOCSolver::populateGridScaling(SimResults& results) const {
     results.pipe_wave_speed_design_fps = report.pipe_wave_speed_design_fps;
     results.pipe_wave_speed_adjusted_fps = report.pipe_wave_speed_adjusted_fps;
     results.pipe_distortion_pct = report.pipe_distortion_pct;
+    results.pipe_courant_number = report.pipe_courant_number;
     results.pipe_num_segments = report.pipe_num_segments;
     results.pipe_interior_dvcm_grid_indices = report.pipe_interior_dvcm_grid_indices;
 }
@@ -893,15 +894,22 @@ void MOCSolver::initGrid() {
             {
                 auto fit2 = node_idx_map_.find(p.from_node);
                 auto tit2 = node_idx_map_.find(p.to_node);
-                auto is_device = [](NodeType t) {
+                auto is_device = [&](int node_idx) {
+                    const auto& inp = nodes_[node_idx].input;
+                    const NodeType t = inp.type;
+                    if (t == NodeType::SurgeReliefValve && inp.set_head <= 0.0) {
+                        // Legacy SRV input stored trigger head in NodeInput::head rather
+                        // than hydraulic head; infer pipe endpoint from the neighbor.
+                        return true;
+                    }
                     return t == NodeType::Valve || t == NodeType::CheckValve ||
                            t == NodeType::Pump || t == NodeType::PRV ||
                            t == NodeType::PSV || t == NodeType::PBV;
                 };
                 bool from_is_device = (fit2 != node_idx_map_.end()) &&
-                                       is_device(nodes_[fit2->second].input.type);
+                                       is_device(fit2->second);
                 bool to_is_device   = (tit2 != node_idx_map_.end()) &&
-                                       is_device(nodes_[tit2->second].input.type);
+                                       is_device(tit2->second);
 
                 if (from_is_device && !to_fixed) {
                     H_start = H_to + Hf_pipe * sgn;
@@ -925,6 +933,8 @@ void MOCSolver::initGrid() {
                 ? static_cast<double>(j) / (ps.num_nodes - 1) : 0.0;
             ps.H[j] = H_start + (H_end - H_start) * t_frac;
         }
+        ps.min_H = ps.H;
+        ps.max_H = ps.H;
 
         pipe_idx_map_[p.id] = i;
         pipes_.push_back(std::move(ps));
@@ -1006,11 +1016,45 @@ void MOCSolver::initGrid() {
         control_rule_states_.push_back(state);
     }
 
-    // Populate O(1) indices directly in NodeState
+    // Populate O(1) indices directly in NodeState and calibrate terminal valves (F8/F5)
     for (int i = 0; i < static_cast<int>(nodes_.size()); ++i) {
         auto& ns = nodes_[i];
         ns.inflow_pipes = node_inflow_pipes_[ns.input.id];
         ns.outflow_pipes = node_outflow_pipes_[ns.input.id];
+        ns.envelope_initialized = false;
+        ns.min_head_ft = 0.0;
+        ns.max_head_ft = 0.0;
+        ns.min_pressure_psi = 0.0;
+        ns.max_pressure_psi = 0.0;
+        ns.min_head_time_s = 0.0;
+        ns.max_head_time_s = 0.0;
+
+        ns.terminal_valve_k_eq0 = 0.0;
+        if ((ns.input.type == NodeType::Valve || ns.input.type == NodeType::Turbine) &&
+            ns.inflow_pipes.size() == 1 && ns.outflow_pipes.empty()) {
+            const int bIn = ns.inflow_pipes[0];
+            const auto& ps = pipes_[bIn];
+            const double H_in0 = ps.H.back();
+            const double Q0_cfs = std::abs(ps.V.back()) * ps.area;
+            const double H_out = ns.input.elevation + std::max(0.0, ns.input.tailwater_depth);
+            const double tau0 = std::clamp(ns.input.current_setting / 100.0, 1e-6, 1.0);
+            const double diam_ft = std::max(ns.input.diameter, 1e-2) / 12.0;
+            const double A_v = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
+
+            if (ns.input.design_head > 0.0 && ns.input.design_flow > 0.0) {
+                const double q_d = ns.input.design_flow * GPM_TO_CFS;
+                ns.terminal_valve_k_eq0 = ns.input.design_head / std::max(q_d * q_d, 1e-12);
+            } else if (ns.input.k_open > 0.0) {
+                ns.terminal_valve_k_eq0 = ns.input.k_open / (2.0 * G_FT_S2 * A_v * A_v);
+            } else if (Q0_cfs > 1e-9 && (H_in0 - H_out) > 1e-6) {
+                // Calibrate open-valve orifice resistance so Q(t) = tau * Q0 * sqrt((H - H_out) / dH0)
+                ns.terminal_valve_k_eq0 = ((H_in0 - H_out) / (Q0_cfs * Q0_cfs)) * (tau0 * tau0);
+            } else {
+                constexpr double Cd_default = 0.6;
+                const double denom = 2.0 * G_FT_S2 * std::pow(Cd_default * A_v, 2.0);
+                ns.terminal_valve_k_eq0 = 1.0 / std::max(denom, 1e-12);
+            }
+        }
     }
 
     // Resolve schedule maps to index-based ResolvedSchedule lists
@@ -1724,49 +1768,61 @@ void MOCSolver::stepMOC() {
 
             const double Q_dem = n.demand * GPM_TO_CFS;
             const double H_junc = (sum_AB_C - Q_dem) / sum_AB;
-            const double H_trigger = n.head;
+            // F8: separate trigger head (set_head) from initial hydraulic head (head).
+            const double H_trigger = (n.set_head > 0.0) ? n.set_head : n.head;
 
-            // Check trigger condition (opens when H_junc > H_trigger)
-            if (ns.valve_position < 1e-6) {
-                if (H_junc > H_trigger) {
-                    ns.valve_position = 1.0; // opens instantly
+            const double d_ft = n.diameter / 12.0;
+            const double A_srv = M_PI_ * (d_ft / 2.0) * (d_ft / 2.0);
+            const double Cd = (n.loss_coeff_out > 1e-6) ? n.loss_coeff_out : 0.6;
+            const double C_orifice_full = Cd * A_srv * std::sqrt(2.0 * G_FT_S2);
+
+            auto solve_srv_head = [&](double pos, double& out_Q) -> double {
+                if (pos <= 1e-9) {
+                    out_Q = 0.0;
+                    return H_junc;
                 }
-            }
-
-            double H_P = H_junc;
-            double Q_srv = 0.0;
-
-            if (ns.valve_position > 1e-6) {
-                // Valve is open — solve orifice equation:
-                //   Q_srv = Cd * A_srv * sqrt(2g * (H_P - elevation))
-                // Let C_orifice = Cd * A_srv * sqrt(2g)
-                // Let X = sqrt(H_P - elevation) >= 0.
-                // Solve quadratic: S_AB * X^2 + C_orifice * X + (S_AB * elevation - S_AB_C + Q_dem) = 0
-                const double d_ft = n.diameter / 12.0;
-                const double A_srv = M_PI_ * (d_ft / 2.0) * (d_ft / 2.0);
-                const double Cd = (n.loss_coeff_out > 1e-6) ? n.loss_coeff_out : 0.6;
-                const double C_orifice = Cd * A_srv * std::sqrt(2.0 * G_FT_S2);
-
+                const double C_orif = pos * C_orifice_full;
                 const double coeff_A = sum_AB;
-                const double coeff_B = C_orifice;
+                const double coeff_B = C_orif;
                 const double coeff_C = sum_AB * n.elevation - sum_AB_C + Q_dem;
-
-                double disc = coeff_B * coeff_B - 4.0 * coeff_A * coeff_C;
+                const double disc = coeff_B * coeff_B - 4.0 * coeff_A * coeff_C;
                 if (disc >= 0.0) {
-                    double X = (-coeff_B + std::sqrt(disc)) / (2.0 * coeff_A);
+                    const double X = (-coeff_B + std::sqrt(disc)) / (2.0 * coeff_A);
                     if (X >= 0.0) {
-                        H_P = X * X + n.elevation;
-                        Q_srv = C_orifice * X;
+                        out_Q = C_orif * X;
+                        return X * X + n.elevation;
                     }
                 }
+                out_Q = 0.0;
+                return H_junc;
+            };
 
-                // Check reclosing condition
-                if (H_P <= H_trigger) {
-                    ns.valve_position = 0.0; // closes
-                    H_P = H_junc;
-                    Q_srv = 0.0;
-                }
+            // Pilot senses actual line head at current valve opening (not closed stagnation head).
+            double Q_sense = 0.0;
+            const double prev_pos = ns.valve_position;
+            const double H_sense = solve_srv_head(prev_pos, Q_sense);
+
+            // Smooth proportional opening/closing (no bang-bang chatter):
+            // target opening scales over a 10% overpressure band (min 5 ft),
+            // rate-limited by opening_time and closing_time.
+            const double overpressure_band_ft =
+                std::max(5.0, 0.10 * std::max(1.0, H_trigger - n.elevation));
+            const double pos_target = (H_sense > H_trigger)
+                ? std::clamp((H_sense - H_trigger) / overpressure_band_ft, 0.0, 1.0)
+                : 0.0;
+
+            if (pos_target > prev_pos) {
+                const double t_open = std::max(dt_, n.opening_time);
+                ns.valve_position = std::min(pos_target, prev_pos + dt_ / t_open);
+            } else if (pos_target < prev_pos) {
+                const double t_close = std::max(dt_, n.closing_time);
+                ns.valve_position = std::max(pos_target, prev_pos - dt_ / t_close);
             }
+            ns.valve_position = std::clamp(ns.valve_position, 0.0, 1.0);
+            ns.valve_velocity = (ns.valve_position - prev_pos) / std::max(dt_, 1e-12);
+
+            double Q_srv = 0.0;
+            const double H_P = solve_srv_head(ns.valve_position, Q_srv);
 
             for (int pi : in_pipes) {
                 set_downstream(pi, H_P);
@@ -2365,6 +2421,27 @@ void MOCSolver::stepMOC() {
 
                 set_downstream(bIn,  H_up);
                 set_upstream  (bOut, H_dn);
+            } else if (in_pipes.size() == 1 && out_pipes.empty()) {
+                // Terminal valve discharging to atmosphere / tailwater (F8/F5):
+                //   H_up = C_P - Bc * Q
+                //   H_up - H_out = (K_eq0 / tau^2) * Q * |Q|
+                const int bIn = in_pipes[0];
+                const double Bc = bndry[bIn].B / bndry[bIn].area;
+                const double H_out = n.elevation + std::max(0.0, n.tailwater_depth);
+                const double tau = std::clamp(n.current_setting / 100.0, 0.0, 1.0);
+
+                double Q = 0.0;
+                double H_up = bndry[bIn].C_P;
+                if (tau > 1e-6 && bndry[bIn].C_P > H_out) {
+                    const double K_eq_term = ns.terminal_valve_k_eq0 / (tau * tau);
+                    Q = quadratic_Q(K_eq_term, Bc, bndry[bIn].C_P - H_out);
+                    if (Q < 0.0) Q = 0.0;
+                    H_up = bndry[bIn].C_P - Bc * Q;
+                }
+                if (H_up < H_vap) {
+                    H_up = H_vap;
+                }
+                set_downstream(bIn, H_up);
             } else {
                 // Multi-pipe valve node: fall back to fixed-head approximation
                 const double H_f = getInitialHead(ns);
@@ -2921,21 +2998,65 @@ void MOCSolver::stepMOC() {
         }
     }
 
-    // Per-micro-step non-finite guard (F2): abort immediately rather than returning NaN/Inf.
+    // Per-micro-step non-finite guard (F2) + running every-step extremes (F7)
+    const double t_step = t_now_ + dt_;
     for (int i = 0; i < num_pipes; ++i) {
-        const auto& ps = pipes_[i];
+        auto& ps = pipes_[i];
         for (int j = 0; j < ps.num_nodes; ++j) {
-            if (!std::isfinite(ps.H[j]) || !std::isfinite(ps.V[j])) {
+            const double hj = ps.H[j];
+            if (!std::isfinite(hj) || !std::isfinite(ps.V[j])) {
                 throw std::runtime_error(
                     "Non-physical state: non-finite head or velocity on pipe '" +
                     pipe_inputs_[i].id + "' at grid index " + std::to_string(j) +
-                    " (t=" + std::to_string(t_now_ + dt_) + " s)."
+                    " (t=" + std::to_string(t_step) + " s)."
                 );
+            }
+            if (hj < ps.min_H[j]) ps.min_H[j] = hj;
+            if (hj > ps.max_H[j]) ps.max_H[j] = hj;
+        }
+    }
+
+    for (int ni = 0; ni < num_nodes; ++ni) {
+        auto& ns = nodes_[ni];
+        const auto& n = ns.input;
+        double H = getInitialHead(ns);
+        const auto& in_p = ns.inflow_pipes;
+        const auto& out_p = ns.outflow_pipes;
+        if (n.type == NodeType::PRV || n.type == NodeType::PBV) {
+            if (!out_p.empty()) H = pipes_[out_p[0]].H.front();
+            else if (!in_p.empty()) H = pipes_[in_p[0]].H.back();
+        } else if (n.type == NodeType::PSV) {
+            if (!in_p.empty()) H = pipes_[in_p[0]].H.back();
+            else if (!out_p.empty()) H = pipes_[out_p[0]].H.front();
+        } else if (!in_p.empty()) {
+            H = pipes_[in_p[0]].H.back();
+        } else if (!out_p.empty()) {
+            H = pipes_[out_p[0]].H.front();
+        }
+        const double P_psi = (H - n.elevation) / psi_to_ft_;
+        if (!ns.envelope_initialized) {
+            ns.envelope_initialized = true;
+            ns.min_head_ft = H;
+            ns.max_head_ft = H;
+            ns.min_pressure_psi = P_psi;
+            ns.max_pressure_psi = P_psi;
+            ns.min_head_time_s = t_step;
+            ns.max_head_time_s = t_step;
+        } else {
+            if (H < ns.min_head_ft) {
+                ns.min_head_ft = H;
+                ns.min_pressure_psi = P_psi;
+                ns.min_head_time_s = t_step;
+            }
+            if (H > ns.max_head_ft) {
+                ns.max_head_ft = H;
+                ns.max_pressure_psi = P_psi;
+                ns.max_head_time_s = t_step;
             }
         }
     }
 
-    t_now_ += dt_;
+    t_now_ = t_step;
 }
 
 // ── Pipe elevation profile helpers ────────────────────────────────────────────
@@ -3885,6 +4006,19 @@ SimResults MOCSolver::run(double total_time_s, double dt,
         recordStep(results);
     }
 
+    for (const auto& ns : nodes_) {
+        const auto& id = ns.input.id;
+        results.node_min_head_ft[id] = ns.min_head_ft;
+        results.node_max_head_ft[id] = ns.max_head_ft;
+        results.node_min_pressure_psi[id] = ns.min_pressure_psi;
+        results.node_max_pressure_psi[id] = ns.max_pressure_psi;
+    }
+    for (int i = 0; i < static_cast<int>(pipes_.size()); ++i) {
+        const auto& id = pipe_inputs_[i].id;
+        results.pipe_min_head_ft[id] = pipes_[i].min_H;
+        results.pipe_max_head_ft[id] = pipes_[i].max_H;
+    }
+
     return results;
 }
 
@@ -4173,9 +4307,15 @@ StepSnapshot MOCSolver::capture_step_snapshot() const {
         if (n.type == NodeType::HydropneumaticTank) {
             node.tank_flow_gpm = ns.tank_flow_gpm;
         }
-        if (n.type == NodeType::CheckValve) {
+        if (n.type == NodeType::CheckValve || n.type == NodeType::SurgeReliefValve) {
             node.valve_position = ns.valve_position;
         }
+        node.min_head_ft = ns.envelope_initialized ? ns.min_head_ft : h;
+        node.max_head_ft = ns.envelope_initialized ? ns.max_head_ft : h;
+        node.min_pressure_psi = ns.envelope_initialized ? ns.min_pressure_psi : node.pressure_psi;
+        node.max_pressure_psi = ns.envelope_initialized ? ns.max_pressure_psi : node.pressure_psi;
+        node.min_head_time_s = ns.min_head_time_s;
+        node.max_head_time_s = ns.max_head_time_s;
 
         snapshot.nodes.push_back(std::move(node));
     }

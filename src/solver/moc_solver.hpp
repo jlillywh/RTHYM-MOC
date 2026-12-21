@@ -103,10 +103,14 @@ struct NodeInput {
     double  ramp_time           = 0.0;   // s (VFD pump speed acceleration/deceleration limit, 0 = instant)
     double  specific_speed      = 1800.0;// specific speed (RPM-GPM-ft, e.g., 1800=radial, 3600=mixed, 7500=axial)
 
-    // Valve / Turbine fields
+    // Valve / Turbine / SurgeReliefValve fields
     double  current_setting     = 100.0; // % open (100 = fully open)
     double  diameter            = 8.0;   // inches (valve orifice / turbine runner)
     double  k_open              = 0.0;   // residual fully-open loss K (Valve; 0 = legacy zero loss at 100%)
+    double  set_head            = 0.0;   // ft HGL trigger setpoint for SurgeReliefValve (0 = legacy fallback to head)
+    double  opening_time        = 0.02;  // s, SRV full-stroke opening time (smooth proportional ramp)
+    double  closing_time        = 0.20;  // s, SRV full-stroke closing time (smooth proportional ramp)
+    double  tailwater_depth     = 0.0;   // ft above elevation for terminal Valve outlet (0 = atmosphere)
     double  design_velocity     = 0.0;   // ft/s  (Turbine; computed from design_flow if 0)
     double  air_release_head    = 0.0;   // ft above elevation where AirValve vent is referenced (default = atmosphere)
     double  air_release_diameter = 0.25; // inches (AirValve small-orifice release port)
@@ -207,7 +211,15 @@ struct SimResults {
     std::unordered_map<std::string, double> pipe_wave_speed_design_fps;
     std::unordered_map<std::string, double> pipe_wave_speed_adjusted_fps;
     std::unordered_map<std::string, double> pipe_distortion_pct;
+    std::unordered_map<std::string, double> pipe_courant_number;
     std::unordered_map<std::string, int>    pipe_num_segments;
+    // Running every-micro-step extremes (tracked inside stepMOC)
+    std::unordered_map<std::string, double> node_min_head_ft;
+    std::unordered_map<std::string, double> node_max_head_ft;
+    std::unordered_map<std::string, double> node_min_pressure_psi;
+    std::unordered_map<std::string, double> node_max_pressure_psi;
+    std::unordered_map<std::string, std::vector<double>> pipe_min_head_ft;
+    std::unordered_map<std::string, std::vector<double>> pipe_max_head_ft;
     // Snapped MOC grid indices for sparse interior DVCM (empty → full interior grid)
     std::unordered_map<std::string, std::vector<int>> pipe_interior_dvcm_grid_indices;
 };
@@ -304,6 +316,8 @@ struct PipeState {
 
     std::vector<double> H;          // head (ft)          [num_nodes]
     std::vector<double> V;          // velocity (ft/s)    [num_nodes]
+    std::vector<double> min_H;      // running min head per grid point (ft) [num_nodes]
+    std::vector<double> max_H;      // running max head per grid point (ft) [num_nodes]
     std::vector<double> V_filtered; // IIR-filtered V for unsteady friction
     std::vector<double> V_prev;     // previous-step V for Vitkovsky dV/dt
     // Vardy-Brown (1995) convolution: weighting function A*·exp(-B*·τ)/√τ written as a
@@ -356,6 +370,15 @@ struct NodeState {
     double surge_level_ft   = 0.0;  // Standpipe current water surface (ft)
     double actual_demand    = 0.0;  // GPM  (updated by solver, Junction/OutflowNode)
     double pdd_ref_head_drop_ft = 0.0; // Steady-state (H0 - z) ft for PDD orifice calibration
+    double terminal_valve_k_eq0 = 0.0; // Calibrated open-valve resistance K_eq0 (ft/cfs^2) for 1-in/0-out terminal valves
+    // Running every-micro-step extremes (tracked inside stepMOC)
+    bool   envelope_initialized = false;
+    double min_head_ft = 0.0;
+    double max_head_ft = 0.0;
+    double min_pressure_psi = 0.0;
+    double max_pressure_psi = 0.0;
+    double min_head_time_s = 0.0;
+    double max_head_time_s = 0.0;
     double gas_volume_ft3   = 0.0;  // HydropneumaticTank / AirValve current gas volume (ft³)
     double gas_constant     = 0.0;  // HydropneumaticTank: C = H_g_abs * V_g^n; AirValve: M = H_g_abs * V_g
 
@@ -517,7 +540,7 @@ private:
     CavitationModel cavitation_model_ = CavitationModel::LegacyClamp;
     bool enable_interior_dvcm_ = false;
     int  max_segments_per_pipe_ = 0; // 0 = uncapped; minimum 2 segments enforced in initGrid()
-    double max_wave_speed_distortion_ = -1.0; // fraction |a'-a|/a; <0 disables check
+    double max_wave_speed_distortion_ = 0.05; // fraction |a'-a|/a (5% default warn); <0 disables check
     WaveSpeedDistortionAction wave_speed_distortion_action_ = WaveSpeedDistortionAction::Warn;
     std::string grid_distortion_warning_;
     double usf_tau_ = 0.5;               // s  boundary-layer relaxation time constant
