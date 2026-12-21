@@ -95,10 +95,10 @@ analysis tool.
   - imported models require materially fewer manual fixes before transient use
   - README limitations list gets shorter and more specific
 - Progress (2026-12):
-  - `[PATTERNS]`, `[DEMANDS]`, `[TIMES]` (`Pattern Timestep` `H:MM[:SS]`, `Start ClockTime`), `[CONTROLS]` (`AT TIME` / `AT CLOCKTIME` with `STATUS`/shorthand/numeric `SETTING` + `IF NODE ... ABOVE|BELOW` threshold & paired `Deadband` hysteresis), and `[RULES]` (node threshold + `SYSTEM TIME|CLOCKTIME`, multi-action `THEN ... AND ...`, binary `ELSE`, `PRIORITY`)
+  - `[PATTERNS]` (junction demands + `[RESERVOIRS]` head patterns via `set_head_schedule()`), `[DEMANDS]`, `[TIMES]` (`Pattern Timestep` `H:MM[:SS]`, `Start ClockTime`), `[CONTROLS]` (`AT TIME` / `AT CLOCKTIME` with `STATUS`/shorthand/numeric `SETTING` + `IF NODE ... ABOVE|BELOW` threshold & paired `Deadband` hysteresis), and `[RULES]` (node threshold + `SYSTEM TIME|CLOCKTIME`, two-clause `SYSTEM TIME|CLOCKTIME` `AND` time windows, multi-action `THEN ... AND ...`, binary `ELSE`, `PRIORITY`)
   - Inline pump/valve head init uses upstream and downstream wntr heads
-  - `docs/import_fidelity.md` + `tests/test_inp_import_fidelity.py`
-  - Remaining: multi-condition `[RULES]` premises (`AND`/`OR`), broader parity INPs
+  - `docs/import_fidelity.md` + `tests/test_inp_import_fidelity.py` (incl. multi-device wntr parity benchmark)
+  - Remaining: multi-condition node `[RULES]` premises (`AND`/`OR`)
 
 ## P1: Engineering Workflow Improvements
 

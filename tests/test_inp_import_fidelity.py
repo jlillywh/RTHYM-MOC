@@ -988,3 +988,218 @@ HEADLOSS H-W
 
     res = solver.run(total_time=0.6, dt=0.01)
     assert res["valve_setting"]["_VALVE_V1"][-1] == pytest.approx(0.0)
+
+
+def test_parse_rules_system_time_windows_and_invalid_multi_and() -> None:
+    """Two-clause SYSTEM TIME/CLOCKTIME AND time windows parse into schedule events; invalid forms warn."""
+    sec = {
+        "TIMES": [["Start", "ClockTime", "6:00", "AM"]],
+        "RULES": [
+            # TOU clocktime window with THEN + ELSE (t_start > 0 emits initial ELSE at t=0)
+            ["RULE", "TOU_PEAK"],
+            ["IF", "SYSTEM", "CLOCKTIME", ">=", "6:00:10", "AM"],
+            ["AND", "SYSTEM", "CLOCKTIME", "<", "6:00:25", "AM"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "CLOSED"],
+            ["ELSE", "PUMP", "PU1", "STATUS", "IS", "OPEN"],
+            ["PRIORITY", "2"],
+            # Elapsed time window starting at 0 without ELSE
+            ["RULE", "START_WINDOW"],
+            ["IF", "SYSTEM", "TIME", "ABOVE", "0"],
+            ["AND", "SYSTEM", "TIME", "BELOW", "0:00:05"],
+            ["THEN", "VALVE", "V1", "SETTING", "IS", "50"],
+            # Inverted bounds (t_start >= t_end) -> unsupported
+            ["RULE", "BAD_INVERTED"],
+            ["IF", "SYSTEM", "TIME", ">=", "0:00:20"],
+            ["AND", "SYSTEM", "TIME", "<=", "0:00:10"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "CLOSED"],
+            # Two upper bounds (no lower bound) -> unsupported
+            ["RULE", "BAD_BOUNDS"],
+            ["IF", "SYSTEM", "TIME", "<", "0:00:10"],
+            ["AND", "SYSTEM", "TIME", "<=", "0:00:20"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "CLOSED"],
+            # Three AND premises -> unsupported
+            ["RULE", "BAD_THREE_AND"],
+            ["IF", "SYSTEM", "TIME", ">=", "0:00:05"],
+            ["AND", "SYSTEM", "TIME", "<", "0:00:15"],
+            ["AND", "NODE", "J1", "PRESSURE", "ABOVE", "20"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "CLOSED"],
+            # Invalid operator on single-clause SYSTEM rule -> unsupported
+            ["RULE", "BAD_SYS_OP"],
+            ["IF", "SYSTEM", "TIME", "<>", "0:00:10"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "CLOSED"],
+            # AND after PRIORITY (state == DONE) -> malformed / unsupported
+            ["RULE", "BAD_AND_AFTER_PRIO"],
+            ["IF", "SYSTEM", "TIME", "IS", "0:00:10"],
+            ["THEN", "PUMP", "PU1", "STATUS", "IS", "CLOSED"],
+            ["PRIORITY", "1"],
+            ["AND", "VALVE", "V1", "STATUS", "IS", "CLOSED"],
+        ],
+    }
+    thresh, timed, unsupported = _parse_rules(sec)
+    assert thresh == []
+    assert unsupported == 5
+    assert timed == [
+        ("PU1", "OPEN", pytest.approx(0.0), 2.0),
+        ("PU1", "CLOSED", pytest.approx(10.0), 2.0),
+        ("PU1", "OPEN", pytest.approx(25.0), 2.0),
+        ("V1", "50", pytest.approx(0.0), 0.0),
+    ]
+
+
+def test_load_inp_reservoir_head_pattern_and_tou_window_e2e(tmp_path: Path) -> None:
+    """[RESERVOIRS] head patterns call set_head_schedule() and TOU time-window rules run end-to-end."""
+    inp_path = tmp_path / "reservoir_pattern_tou.inp"
+    inp_path.write_text(
+        """[TIMES]
+Pattern Timestep 0:00:00.2
+Start ClockTime 6:00 AM
+
+[PATTERNS]
+HPAT 1.0 1.25 1.25
+
+[JUNCTIONS]
+J1 0 0
+J2 0 0
+
+[RESERVOIRS]
+R1 100 HPAT
+R2 80
+
+[PIPES]
+P1 R1 J1 400 12 130 0 OPEN
+P2 J2 R2 400 12 130 0 OPEN
+
+[VALVES]
+V1 J1 J2 12 TCV 0
+
+[RULES]
+RULE TOU_CLOSE_WINDOW
+IF SYSTEM CLOCKTIME >= 6:00:00.1 AM
+AND SYSTEM CLOCKTIME < 6:00:00.3 AM
+THEN VALVE V1 STATUS IS CLOSED
+ELSE VALVE V1 STATUS IS OPEN
+PRIORITY 3
+
+[OPTIONS]
+UNITS GPM
+HEADLOSS H-W
+""",
+        encoding="utf-8",
+    )
+    head_scheds: list[tuple[str, list]] = []
+    valve_scheds: list[tuple[str, list]] = []
+    orig_hs = m.MOCSolver.set_head_schedule
+    orig_vs = m.MOCSolver.set_valve_schedule
+
+    def cap_hs(self, nid, sched):
+        head_scheds.append((nid, list(sched)))
+        return orig_hs(self, nid, sched)
+
+    def cap_vs(self, nid, sched):
+        valve_scheds.append((nid, list(sched)))
+        return orig_vs(self, nid, sched)
+
+    with (
+        mock.patch.object(m.MOCSolver, "set_head_schedule", cap_hs),
+        mock.patch.object(m.MOCSolver, "set_valve_schedule", cap_vs),
+    ):
+        solver = m.load_inp(
+            str(inp_path),
+            use_wntr=False,
+            initial_flows={"P1": 300.0, "P2": 300.0, "V1": 300.0},
+            initial_heads={"J1": 95.0, "J2": 85.0},
+        )
+
+    assert head_scheds == [
+        ("R1", [(0.0, 100.0), (pytest.approx(0.2), 125.0), (pytest.approx(0.4), 125.0)])
+    ]
+    assert valve_scheds == [
+        ("_VALVE_V1", [(0.0, 100.0), (pytest.approx(0.1), 0.0), (pytest.approx(0.3), 100.0)])
+    ]
+
+    res = solver.run(total_time=0.5, dt=0.01)
+    assert res["node_head"]["R1"][0] == pytest.approx(100.0, abs=0.5)
+    assert res["node_head"]["R1"][-1] == pytest.approx(125.0, abs=0.5)
+    idx_close = int(round(0.1 / 0.01))
+    assert res["valve_setting"]["_VALVE_V1"][idx_close] == pytest.approx(0.0, abs=1e-6)
+    assert res["valve_setting"]["_VALVE_V1"][-1] == pytest.approx(100.0)
+
+
+def test_load_inp_multi_device_wntr_parity_benchmark(tmp_path: Path) -> None:
+    """Multi-device INP (reservoir head pattern, pump, CV, PRV, demand pattern, TOU window) matches wntr steady state."""
+    wntr = pytest.importorskip("wntr")
+    inp_path = tmp_path / "utility_parity.inp"
+    inp_path.write_text(
+        """[TITLE]
+Multi-device utility parity benchmark
+
+[TIMES]
+Duration 0:05
+Hydraulic Timestep 0:01
+Pattern Timestep 0:00:01
+Start ClockTime 6:00 AM
+
+[PATTERNS]
+HPAT 1.1 1.15
+DPAT 1.0 1.1
+
+[RESERVOIRS]
+R_SRC 100 HPAT
+
+[TANKS]
+T_ZONE 120 20 0 40 50 0
+
+[JUNCTIONS]
+J_SUC 50 0
+J_DIS 50 0
+J_PRV_IN 50 0
+J_PRV_OUT 50 0
+J_ZONE 50 200 DPAT
+
+[PIPES]
+P_SUC R_SRC J_SUC 200 12 130 0 OPEN
+P_CV J_DIS J_PRV_IN 500 12 130 0 CV
+P_DIST J_PRV_OUT J_ZONE 500 12 130 0 OPEN
+P_TANK J_ZONE T_ZONE 300 12 130 0 OPEN
+
+[PUMPS]
+PU1 J_SUC J_DIS HEAD C_PUMP
+
+[VALVES]
+PRV1 J_PRV_IN J_PRV_OUT 12 PRV 45 0
+
+[CURVES]
+C_PUMP 0 120
+C_PUMP 400 100
+C_PUMP 800 40
+
+[RULES]
+RULE TOU_PUMP_PAUSE
+IF SYSTEM CLOCKTIME >= 6:00:01 AM
+AND SYSTEM CLOCKTIME < 6:00:02 AM
+THEN PUMP PU1 STATUS IS CLOSED
+ELSE PUMP PU1 STATUS IS OPEN
+
+[OPTIONS]
+UNITS GPM
+HEADLOSS H-W
+""",
+        encoding="utf-8",
+    )
+    wn = wntr.network.WaterNetworkModel(str(inp_path))
+    wntr_res = wntr.sim.EpanetSimulator(wn).run_sim()
+
+    solver = m.load_inp(str(inp_path), use_wntr=True)
+    res = solver.run(total_time=2.5, dt=0.05)
+
+    # Initial t=0 heads match wntr steady state (including R_SRC = 1.1 * 100 = 110 ft)
+    assert res["node_head"]["R_SRC"][0] == pytest.approx(110.0, abs=0.5)
+    for nid in ("R_SRC", "J_SUC", "J_DIS", "J_PRV_IN", "J_PRV_OUT", "J_ZONE", "T_ZONE"):
+        wntr_head_ft = float(wntr_res.node["head"].iloc[0][nid]) / 0.3048
+        assert res["node_head"][nid][0] == pytest.approx(wntr_head_ft, abs=0.5)
+
+    assert res["node_head"]["R_SRC"][-1] == pytest.approx(115.0, abs=0.5)
+    assert res["pump_speed"]["_PUMP_PU1"][0] == pytest.approx(100.0)
+    idx_closed = int(round(1.0 / 0.05))
+    assert res["pump_speed"]["_PUMP_PU1"][idx_closed] == pytest.approx(0.0, abs=1e-6)
+    assert res["pump_speed"]["_PUMP_PU1"][-1] == pytest.approx(100.0)

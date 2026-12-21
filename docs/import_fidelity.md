@@ -8,11 +8,11 @@ Roadmap item **4 — Industry-ready import fidelity**: what `rthym_moc.load_inp(
 |--------------|-----------------|
 | `[JUNCTIONS]` base demand + optional pattern ID | Base demand stored; multiplier at pattern index 0 applied to initial `Junction.demand` |
 | `[DEMANDS]` | Added to junction base demand; optional pattern ID |
-| `[PATTERNS]` | Index 0 sets initial demand; 2+ points → `set_demand_schedule()` on the junction |
+| `[PATTERNS]` | Index 0 sets initial junction demand / reservoir head; 2+ points → `set_demand_schedule()` on junctions and `set_head_schedule()` on `[RESERVOIRS]` |
 | `[TIMES]` `Pattern Timestep` & `Start ClockTime` | Decimal hours or `H:MM[:SS]` converted to seconds; `Start ClockTime` anchors `AT CLOCKTIME` and `SYSTEM CLOCKTIME` (default `12:00 AM`) |
 | `[CONTROLS]` `LINK … [STATUS\|SETTING] OPEN\|CLOSED\|<num> AT TIME\|CLOCKTIME …` | → `set_pump_schedule("_PUMP_<id>")` or `set_valve_schedule("_VALVE_<id>")` (decimal hours, `H:MM[:SS]`, 12-h AM/PM, or 24-h clock time; pump speed multiplier converted to `%`) |
 | `[CONTROLS]` `LINK … [STATUS\|SETTING] OPEN\|CLOSED\|<num> IF NODE <nid> ABOVE\|BELOW <val>` | → `add_control_rule()` (`ControlType.Threshold`, or paired `BELOW`+`ABOVE` hysteresis → `ControlType.Deadband`) |
-| `[RULES]` single-clause `IF NODE\|TANK\|JUNCTION … LEVEL\|PRESSURE\|HEAD ABOVE\|BELOW …` + `SYSTEM TIME\|CLOCKTIME IS\|=\|ABOVE\|>= …`, multi-action `THEN … AND …`, binary `ELSE`, and `PRIORITY` | → `add_control_rule()` (`ControlType.Threshold` / paired `ControlType.Deadband`, highest `PRIORITY` wins) or deterministic time-schedule events; unsupported multi-condition `AND`/`OR` premises or non-zero `THEN`+`ELSE` pairs emit `UserWarning` |
+| `[RULES]` single-clause `IF NODE\|TANK\|JUNCTION … LEVEL\|PRESSURE\|HEAD ABOVE\|BELOW …`, `SYSTEM TIME\|CLOCKTIME IS\|=\|ABOVE\|>= …`, two-clause `SYSTEM TIME\|CLOCKTIME` `AND` time windows (`>= t1 AND < t2`), multi-action `THEN … AND …`, binary `ELSE`, and `PRIORITY` | → `add_control_rule()` (`ControlType.Threshold` / paired `ControlType.Deadband`, highest `PRIORITY` wins) or deterministic time-schedule events; unsupported multi-condition node `AND`/`OR` premises or non-zero `THEN`+`ELSE` pairs emit `UserWarning` |
 | `[STATUS]` | Pipe/pump/valve open, closed, CV |
 | wntr steady solve (`use_wntr=True`) | Initial link flows and node heads |
 | Inline pump/valve heads | Prefer wntr head on generated node, else upstream, else downstream junction |
@@ -21,9 +21,9 @@ Roadmap item **4 — Industry-ready import fidelity**: what `rthym_moc.load_inp(
 
 | EPANET input | Workaround |
 |--------------|------------|
-| Multi-condition `[RULES]` premises (`AND`/`OR`) or non-zero `THEN`+`ELSE` pairs on the same link | `MOCSolver.add_control_rule()` (Threshold, Deadband, PID, PCV) |
+| Multi-condition node `[RULES]` premises (`AND`/`OR`) or non-zero `THEN`+`ELSE` pairs on the same link | `MOCSolver.add_control_rule()` (Threshold, Deadband, PID, PCV) |
 | Non-`LINK` `[CONTROLS]` objects | Build schedules in Python or JS |
-| `[PATTERNS]` on reservoirs/tanks | Not mapped |
+| `[PATTERNS]` on tanks | Not mapped |
 | FCV / GPV valves | Treated as open TCV with warning |
 
 ## Control time units

@@ -754,6 +754,30 @@ def _parse_rule_action(row: list[str]) -> tuple[str, str] | None:
     return row[2], val_tok
 
 
+def _parse_system_time_clause(
+    row: list[str],
+    start_clock_s: float,
+) -> tuple[str, float] | None:
+    """Parse ``IF|AND SYSTEM TIME|CLOCKTIME <op> <val> [AM|PM]`` -> ``(op, time_s)``."""
+    if len(row) < 5 or row[1].upper() != "SYSTEM":
+        return None
+    sys_attr = row[2].upper()
+    op = row[3].upper()
+    if op not in ("IS", "=", "ABOVE", ">=", ">", "BELOW", "<=", "<"):
+        return None
+    event_t: float | None = None
+    if sys_attr == "TIME" and len(row) == 5:
+        event_t = _parse_epanet_time_seconds(row[4])
+    elif sys_attr == "CLOCKTIME" and len(row) in (5, 6):
+        ampm = row[5] if len(row) == 6 else None
+        clock_s = _parse_clocktime_seconds(row[4], ampm)
+        if clock_s is not None:
+            event_t = _clocktime_to_sim_seconds(clock_s, start_clock_s)
+    if event_t is None:
+        return None
+    return (op, event_t)
+
+
 def _parse_rules(
     sec: dict,
 ) -> tuple[
@@ -767,10 +791,12 @@ def _parse_rules(
     - Single-clause node threshold rules (``IF NODE|TANK|JUNCTION <nid> LEVEL|PRESSURE|HEAD ABOVE|BELOW <val>``)
       with one or more ``THEN`` actions (``AND``), optional complementary ``ELSE`` actions, and
       optional ``PRIORITY <num>``.
-    - Time-based rules (``IF SYSTEM TIME|CLOCKTIME IS|=|ABOVE|>= <t> [AM|PM]``) with one or more
-      ``THEN`` actions and optional ``PRIORITY <num>``.
+    - Time-based rules (``IF SYSTEM TIME|CLOCKTIME IS|=|ABOVE|>= <t> [AM|PM]``) and two-clause
+      time-window rules (``IF SYSTEM TIME|CLOCKTIME ABOVE|>=|> <t1> AND SYSTEM TIME|CLOCKTIME BELOW|<=|< <t2>``)
+      with one or more ``THEN`` actions, optional ``ELSE`` actions (for time windows), and
+      optional ``PRIORITY <num>``.
 
-    Unsupported composite premises (multi-condition ``AND``/``OR``), non-zero ``THEN``+``ELSE``
+    Unsupported composite premises (multi-condition node ``AND``/``OR``), non-zero ``THEN``+``ELSE``
     pairs on the same link, or unrecognized syntax are counted in ``unsupported_count`` so the
     caller emits an explicit ``UserWarning`` rather than silently approximating.
     """
@@ -815,7 +841,9 @@ def _parse_rules(
                 state = "ELSE"
                 else_rows.append(row)
             elif kw == "AND":
-                if state == "THEN":
+                if state == "IF" and cond_rows:
+                    cond_rows.append(row)
+                elif state == "THEN":
                     then_rows.append(row)
                 elif state == "ELSE":
                     else_rows.append(row)
@@ -855,28 +883,43 @@ def _parse_rules(
             unsupported += 1
             continue
 
+        if len(cond_rows) == 2:
+            # Two-clause SYSTEM TIME / CLOCKTIME AND time window: [t_start, t_end)
+            c0 = _parse_system_time_clause(cond_rows[0], start_clock_s)
+            c1 = _parse_system_time_clause(cond_rows[1], start_clock_s)
+            if c0 is None or c1 is None:
+                unsupported += 1
+                continue
+            lowers = [t for op, t in (c0, c1) if op in ("ABOVE", ">=", ">")]
+            uppers = [t for op, t in (c0, c1) if op in ("BELOW", "<=", "<")]
+            if len(lowers) != 1 or len(uppers) != 1 or lowers[0] >= uppers[0]:
+                unsupported += 1
+                continue
+            t_start, t_end = lowers[0], uppers[0]
+            if else_actions and t_start > 0.0:
+                for lid, val_tok in else_actions:
+                    time_events.append((lid, val_tok, 0.0, priority))
+            for lid, val_tok in then_actions:
+                time_events.append((lid, val_tok, t_start, priority))
+            for lid, val_tok in else_actions:
+                time_events.append((lid, val_tok, t_end, priority))
+            continue
+
+        if len(cond_rows) > 2:
+            unsupported += 1
+            continue
+
         if_row = cond_rows[0]
-        # 1. SYSTEM TIME / SYSTEM CLOCKTIME rule -> deterministic schedule events
+        # 1. Single-clause SYSTEM TIME / SYSTEM CLOCKTIME rule -> deterministic schedule events
         if len(if_row) >= 5 and if_row[1].upper() == "SYSTEM":
             if else_actions:
                 unsupported += 1
                 continue
-            sys_attr = if_row[2].upper()
-            op = if_row[3].upper()
-            if op not in ("IS", "=", "ABOVE", ">="):
+            parsed_sys = _parse_system_time_clause(if_row, start_clock_s)
+            if parsed_sys is None or parsed_sys[0] not in ("IS", "=", "ABOVE", ">="):
                 unsupported += 1
                 continue
-            event_t: float | None = None
-            if sys_attr == "TIME" and len(if_row) == 5:
-                event_t = _parse_epanet_time_seconds(if_row[4])
-            elif sys_attr == "CLOCKTIME" and len(if_row) in (5, 6):
-                ampm = if_row[5] if len(if_row) == 6 else None
-                clock_s = _parse_clocktime_seconds(if_row[4], ampm)
-                if clock_s is not None:
-                    event_t = _clocktime_to_sim_seconds(clock_s, start_clock_s)
-            if event_t is None:
-                unsupported += 1
-                continue
+            event_t = parsed_sys[1]
             for lid, val_tok in then_actions:
                 time_events.append((lid, val_tok, event_t, priority))
             continue
@@ -1085,8 +1128,10 @@ def _attach_import_schedules(
     *,
     nodes: dict[str, NodeInput] | None = None,
     units: str = "GPM",
+    reservoir_patterns: dict[str, str] | None = None,
+    reservoir_base_heads: dict[str, float] | None = None,
 ) -> None:
-    """Register demand / pump / valve schedules and threshold rules derived from the INP file."""
+    """Register demand / head / pump / valve schedules and threshold rules derived from the INP file."""
     dt_pat_s = _pattern_timestep_seconds(sec)
 
     for jid, base in base_demands.items():
@@ -1098,6 +1143,16 @@ def _attach_import_schedules(
             for i, mult in enumerate(patterns[pid])
         ]
         solver.set_demand_schedule(jid, sched)
+
+    for rid, base_head in (reservoir_base_heads or {}).items():
+        pid = (reservoir_patterns or {}).get(rid)
+        if not pid or pid not in patterns or len(patterns[pid]) < 2:
+            continue
+        head_sched = [
+            (i * dt_pat_s, base_head * mult)
+            for i, mult in enumerate(patterns[pid])
+        ]
+        solver.set_head_schedule(rid, head_sched)
 
     parsed_threshold_rules, rule_time_events, unsupported_rules = _parse_rules(sec)
 
@@ -1321,14 +1376,24 @@ def load_inp(
 
     _apply_pattern_demands(nodes, patterns, base_demands, demand_patterns)
 
+    reservoir_base_heads: dict[str, float] = {}
+    reservoir_patterns: dict[str, str] = {}
     for row in sec.get("RESERVOIRS", []):
         if len(row) < 2:
             continue
         nid  = row[0]
         head = float(row[1]) * lf
+        reservoir_base_heads[nid] = head
+        if len(row) >= 3:
+            reservoir_patterns[nid] = row[2]
         n = NodeInput()
         n.id = nid;  n.type = "PressureBoundary"
-        n.elevation = 0.0;  n.head = head
+        n.elevation = 0.0
+        rpid = reservoir_patterns.get(nid)
+        if rpid and rpid in patterns and patterns[rpid]:
+            n.head = head * patterns[rpid][0]
+        else:
+            n.head = head
         nodes[nid] = n
 
     for row in sec.get("TANKS", []):
@@ -1706,6 +1771,8 @@ def load_inp(
         valve_initial_setting,
         nodes=nodes,
         units=units,
+        reservoir_patterns=reservoir_patterns,
+        reservoir_base_heads=reservoir_base_heads,
     )
 
     non_link_controls = [
