@@ -94,11 +94,11 @@ analysis tool.
 - Exit criteria:
   - imported models require materially fewer manual fixes before transient use
   - README limitations list gets shorter and more specific
-- Progress (2026-05):
-  - `[PATTERNS]`, `[DEMANDS]`, simple `[CONTROLS]` LINK/STATUS/AT TIME → schedules
+- Progress (2026-12):
+  - `[PATTERNS]`, `[DEMANDS]`, `[CONTROLS]` (`LINK ... AT TIME` with `STATUS`/shorthand/numeric `SETTING` + `IF NODE ... ABOVE|BELOW` threshold & paired `Deadband` hysteresis), and single-clause `[RULES]` (`LEVEL`/`PRESSURE`/`HEAD` -> `PUMP`/`VALVE`/`LINK`)
   - Inline pump/valve head init uses upstream and downstream wntr heads
   - `docs/import_fidelity.md` + `tests/test_inp_import_fidelity.py`
-  - Remaining: `[RULES]`, NODE controls, SETTINGS controls, broader parity INPs
+  - Remaining: multi-clause `[RULES]` (`AND`/`OR`/`ELSE`/`PRIORITY`), `AT CLOCKTIME`, broader parity INPs
 
 ## P1: Engineering Workflow Improvements
 
