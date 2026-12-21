@@ -133,6 +133,11 @@ def node_si(
     speed_rpm: float | None = None,
     efficiency: float | None = None,
     ramp_time_s: float | None = None,
+    set_head_m: float | None = None,
+    low_set_head_m: float | None = None,
+    sav_hold_time_s: float | None = None,
+    opening_time_s: float | None = None,
+    closing_time_s: float | None = None,
 ) -> NodeInput:
     """Create a :class:`NodeInput` from SI-unit keyword arguments.
 
@@ -196,6 +201,16 @@ def node_si(
         node.efficiency = float(efficiency)
     if ramp_time_s is not None:
         node.ramp_time = float(ramp_time_s)
+    if set_head_m is not None:
+        node.set_head = length_m_to_ft(set_head_m)
+    if low_set_head_m is not None:
+        node.low_set_head = length_m_to_ft(low_set_head_m)
+    if sav_hold_time_s is not None:
+        node.sav_hold_time = float(sav_hold_time_s)
+    if opening_time_s is not None:
+        node.opening_time = float(opening_time_s)
+    if closing_time_s is not None:
+        node.closing_time = float(closing_time_s)
 
     return node
 

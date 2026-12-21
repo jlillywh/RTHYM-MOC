@@ -365,7 +365,8 @@ PYBIND11_MODULE(_rthym_moc, m) {
                     "Valve", "Turbine", "Pump",
                     "Standpipe" (open surge tank — R-THYM SurgeControl),
                     "HydropneumaticTank" (closed pressurized vessel — R-THYM SurgeTank),
-                    "InflowNode", "OutflowNode", "SurgeReliefValve" (or "SRV")
+                    "InflowNode", "OutflowNode", "SurgeReliefValve" (or "SRV"),
+                    "SurgeAnticipationValve" (or "SAV")
         elevation : float, ft
         head : float, ft
             For Tank/PressureBoundary: HGL.
@@ -449,6 +450,8 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("valve_curve_exponent", &NodeInput::valve_curve_exponent)
         .def_readwrite("valve_tau_curve",  &NodeInput::valve_tau_curve)
         .def_readwrite("set_head",         &NodeInput::set_head)
+        .def_readwrite("low_set_head",     &NodeInput::low_set_head)
+        .def_readwrite("sav_hold_time",    &NodeInput::sav_hold_time)
         .def_readwrite("opening_time",     &NodeInput::opening_time)
         .def_readwrite("closing_time",     &NodeInput::closing_time)
         .def_readwrite("tailwater_depth",  &NodeInput::tailwater_depth)
@@ -775,6 +778,9 @@ PYBIND11_MODULE(_rthym_moc, m) {
                     d["max_pressure_psi"] = nd.max_pressure_psi;
                     d["min_head_time_s"] = nd.min_head_time_s;
                     d["max_head_time_s"] = nd.max_head_time_s;
+                    if (nd.valve_position.has_value()) {
+                        d["valve_position"] = *nd.valve_position;
+                    }
                     nodes_out[nd.id.c_str()] = d;
                 }
                 py::dict out;

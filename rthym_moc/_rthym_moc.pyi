@@ -93,6 +93,8 @@ class NodeInput:
     valve_curve_exponent: float
     valve_tau_curve: list[tuple[float, float]]
     set_head: float
+    low_set_head: float
+    sav_hold_time: float
     opening_time: float
     closing_time: float
     tailwater_depth: float

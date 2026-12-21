@@ -42,6 +42,7 @@ enum class NodeType {
     InflowNode,          // Demand node that injects flow (demand sign is negative)
     OutflowNode,         // Standard demand node
     SurgeReliefValve,    // Self-acting overpressure relief valve
+    SurgeAnticipationValve, // Dual-pilot (high-pressure + low-pressure/hold) surge anticipation valve
 };
 
 enum class CavitationModel {
@@ -128,9 +129,11 @@ struct NodeInput {
     ValveCurve valve_curve      = ValveCurve::Linear; // stroke % -> effective discharge opening tau(s) (F9)
     double  valve_curve_exponent = 1.0;  // PowerLaw exponent Em in tau = (s/100)^Em (e.g. 1.5 for Wylie & Streeter)
     std::vector<std::pair<double, double>> valve_tau_curve; // Custom (stroke_pct in [0,100], tau in [0,1])
-    double  set_head            = 0.0;   // ft HGL trigger setpoint for SurgeReliefValve (0 = legacy fallback to head)
-    double  opening_time        = 0.02;  // s, SRV full-stroke opening time (smooth proportional ramp)
-    double  closing_time        = 0.20;  // s, SRV full-stroke closing time (smooth proportional ramp)
+    double  set_head            = 0.0;   // ft HGL trigger setpoint for SurgeReliefValve / SAV high pilot (0 = legacy fallback to head)
+    double  low_set_head        = 0.0;   // ft HGL low-pressure anticipation pilot setpoint for SAV (<= 0 disables low pilot)
+    double  sav_hold_time       = 2.0;   // s, SAV open hold timer after low-pressure trip before slow closing
+    double  opening_time        = 0.02;  // s, SRV/SAV full-stroke opening time (smooth proportional ramp)
+    double  closing_time        = 0.20;  // s, SRV/SAV full-stroke closing time (smooth proportional ramp)
     double  tailwater_depth     = 0.0;   // ft above elevation for terminal Valve outlet (0 = atmosphere)
     double  design_velocity     = 0.0;   // ft/s  (Turbine; computed from design_flow if 0)
     double  air_release_head    = 0.0;   // ft above elevation where AirValve vent is referenced (default = atmosphere)
@@ -396,6 +399,8 @@ struct NodeState {
         // CheckValve closure dynamics state
         double valve_position = 1.0;     // 1.0 = fully open, 0.0 = fully closed
         double valve_velocity = 0.0;     // rate of closure/opening (1/s)
+        double sav_hold_remaining_s = 0.0; // SurgeAnticipationValve remaining open-hold timer (s)
+        bool   sav_low_latched = false;    // SurgeAnticipationValve one-shot low-pilot latch (re-arms once closed & recovered)
         bool is_closing = false;         // true if closure is in progress
         bool cv_closed = false;          // F10: dynamic check-valve seated state
         bool cv_slam_next_step = false;  // F10: seat on next step after hitting exact V_R
