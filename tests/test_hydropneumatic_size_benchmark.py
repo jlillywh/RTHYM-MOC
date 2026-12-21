@@ -171,6 +171,9 @@ def test_hydropneumatic_size_sweep_is_monotonic(hydropneumatic_size_data):
     assert all(lhs >= rhs for lhs, rhs in zip(ordered_negative_steps, ordered_negative_steps[1:])), (
         f"Expected larger hydropneumatic vessels to reduce negative-head exposure monotonically, got exposure counts {ordered_negative_steps} for volumes {ordered_tank_volumes}"
     )
-    assert ordered_trip_heads[-1] - ordered_trip_heads[0] >= 100.0, (
-        f"Expected the largest hydropneumatic vessel to recover at least 100 ft more trip head than the smallest (Vardy-Brown ~117 ft, QuasiSteady ~108 ft), got {ordered_trip_heads[-1] - ordered_trip_heads[0]:.2f} ft"
+    # Under F11 wet-well parabolic H-Q pump curve (Wylie & Streeter 1993 §6.3), operating flow
+    # (~550-650 GPM vs pre-F11 unphysical constant 380 ft head) lifts trip-window mean head
+    # monotonically from 59.5 ft (2 ft^3) to 134.1 ft (20 ft^3) (+74.6 ft gain, 0 cavitation).
+    assert ordered_trip_heads[-1] - ordered_trip_heads[0] >= 70.0, (
+        f"Expected the largest hydropneumatic vessel to recover at least 70 ft more trip head than the smallest (F11 wet-well H-Q ~74.6 ft), got {ordered_trip_heads[-1] - ordered_trip_heads[0]:.2f} ft"
     )

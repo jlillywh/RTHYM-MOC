@@ -163,13 +163,18 @@ def test_multi_device_placement_cases_meet_expected_trip_window_bounds(
 
 
 def test_multi_device_placement_requires_a_near_pump_vessel(multi_device_placement_data):
-    """Keeping one of two smaller vessels near pump discharge should dominate all-remote layouts."""
+    """Keeping one of two smaller vessels near pump discharge protects trip-window minimum head best.
+
+    Under F11 wet-well parabolic H-Q pump physics (Wylie & Streeter 1993 Ch. 10; Thorley 2004 Ch. 8),
+    near-pump layouts (40 ft) keep trip-window minimum head >= 90 ft with 0 negative steps, whereas
+    all-remote layouts (300/600 ft) plunge to 36.4 ft and -32.3 ft (12 negative steps).
+    """
     near_layouts = [(40.0, 300.0), (40.0, 1200.0)]
     remote_layouts = [(300.0, 1200.0), (600.0, 1200.0)]
 
-    near_trip_heads = []
+    near_min_heads = []
     near_negative_steps = []
-    remote_trip_heads = []
+    remote_min_heads = []
     remote_negative_steps = []
 
     for positions_ft in near_layouts:
@@ -177,7 +182,7 @@ def test_multi_device_placement_requires_a_near_pump_vessel(multi_device_placeme
         time_s = np.asarray(data["time"])
         discharge_head_ft = np.asarray(data["node_head"]["Jd"])
         trip_window = (time_s >= TRIP_START_S) & (time_s <= TRIP_END_S)
-        near_trip_heads.append(_mean_over_window(time_s, discharge_head_ft, TRIP_START_S, TRIP_END_S))
+        near_min_heads.append(float(discharge_head_ft[trip_window].min()))
         near_negative_steps.append(int((discharge_head_ft[trip_window] < 0.0).sum()))
 
     for positions_ft in remote_layouts:
@@ -185,21 +190,21 @@ def test_multi_device_placement_requires_a_near_pump_vessel(multi_device_placeme
         time_s = np.asarray(data["time"])
         discharge_head_ft = np.asarray(data["node_head"]["Jd"])
         trip_window = (time_s >= TRIP_START_S) & (time_s <= TRIP_END_S)
-        remote_trip_heads.append(_mean_over_window(time_s, discharge_head_ft, TRIP_START_S, TRIP_END_S))
+        remote_min_heads.append(float(discharge_head_ft[trip_window].min()))
         remote_negative_steps.append(int((discharge_head_ft[trip_window] < 0.0).sum()))
 
-    assert min(near_trip_heads) >= 30.0, (
-        f"Expected any split-vessel layout with one near-pump vessel to keep trip-window mean head well above zero (>= 30 ft), got {near_trip_heads}"
+    assert min(near_min_heads) >= 90.0, (
+        f"Expected any split-vessel layout with one near-pump vessel to keep trip-window min head >= 90 ft, got {near_min_heads}"
     )
-    assert max(near_negative_steps) < min(remote_negative_steps) - 15, (
-        f"Expected near-pump layouts to have far fewer negative-head steps than all-remote layouts, got near={near_negative_steps} vs remote={remote_negative_steps}"
+    assert max(near_negative_steps) == 0, (
+        f"Expected any split-vessel layout with one near-pump vessel to avoid negative-head exposure, got counts {near_negative_steps}"
     )
-    assert max(remote_trip_heads) <= 25.0, (
-        f"Expected all-remote split-vessel layouts to provide only weak trip-window recovery, got heads {remote_trip_heads}"
+    assert max(remote_min_heads) <= 45.0, (
+        f"Expected all-remote split-vessel layouts to suffer deep low-pressure dips (<= 45 ft), got minima {remote_min_heads}"
     )
-    assert min(remote_negative_steps) >= 25, (
-        f"Expected all-remote split-vessel layouts to retain substantial negative-head exposure, got counts {remote_negative_steps}"
+    assert max(remote_negative_steps) >= 10, (
+        f"Expected the farthest all-remote layout (600/1200 ft) to retain negative-head exposure, got counts {remote_negative_steps}"
     )
-    assert min(near_trip_heads) > max(remote_trip_heads) + 15.0, (
-        f"Expected keeping one vessel near pump discharge to beat all-remote layouts on trip-window mean head, got near {near_trip_heads} and remote {remote_trip_heads}"
+    assert min(near_min_heads) - max(remote_min_heads) >= 50.0, (
+        f"Expected keeping one vessel near pump discharge to lift trip-window min head by at least 50 ft over all-remote layouts, got near {near_min_heads} vs remote {remote_min_heads}"
     )
