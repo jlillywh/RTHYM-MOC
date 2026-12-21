@@ -1023,6 +1023,8 @@ void MOCSolver::initGrid() {
         ns.has_resolved_ports = false;
         ns.up_port = DevicePort{-1, true};
         ns.dn_port = DevicePort{-1, false};
+        ns.up_cavity_volume_ft3 = 0.0;
+        ns.dn_cavity_volume_ft3 = 0.0;
         ns.envelope_initialized = false;
         ns.min_head_ft = 0.0;
         ns.max_head_ft = 0.0;
@@ -1391,16 +1393,25 @@ void MOCSolver::stepMOC() {
         }
 
         // ── Interior nodes  j = 1 … N-2  (C+ from left, C- from right) ───
+        // Preserve previous-step split-column velocities (V_in / V_out) when interior DVCM is active.
+        const double prev_v_in_1 = (enable_interior_dvcm_ && N > 2 && ps.segments[1].split_active)
+            ? ps.segments[1].V_in : (N > 1 ? ps.V[1] : 0.0);
+        double prev_v_out_left = ps.V[0];
         for (int j = 1; j < N - 1; ++j) {
+            const double prev_v_out_self = (enable_interior_dvcm_ && ps.segments[static_cast<std::size_t>(j)].split_active)
+                ? ps.segments[static_cast<std::size_t>(j)].V_out : ps.V[j];
+            const double prev_v_in_right = (enable_interior_dvcm_ && (j + 1) < (N - 1) && ps.segments[static_cast<std::size_t>(j + 1)].split_active)
+                ? ps.segments[static_cast<std::size_t>(j + 1)].V_in : ps.V[j + 1];
+
             double H_L, V_L, H_R, V_R;
             if (interpolation_mode_) {
                 H_L = (1.0 - Cr) * ps.H[j] + Cr * ps.H[j-1];
-                V_L = (1.0 - Cr) * ps.V[j] + Cr * ps.V[j-1];
+                V_L = (1.0 - Cr) * ps.V[j] + Cr * prev_v_out_left;
                 H_R = (1.0 - Cr) * ps.H[j] + Cr * ps.H[j+1];
-                V_R = (1.0 - Cr) * ps.V[j] + Cr * ps.V[j+1];
+                V_R = (1.0 - Cr) * ps.V[j] + Cr * prev_v_in_right;
             } else {
-                H_L = ps.H[j-1]; V_L = ps.V[j-1];
-                H_R = ps.H[j+1]; V_R = ps.V[j+1];
+                H_L = ps.H[j-1]; V_L = prev_v_out_left;
+                H_R = ps.H[j+1]; V_R = prev_v_in_right;
             }
 
             const double R_A = steadyFrictionResistance(ps, pipe_input, dx_char, V_L);
@@ -1422,21 +1433,50 @@ void MOCSolver::stepMOC() {
             double Vj = (C_P - C_M) / (2.0 * B);
 
             if (interiorDvcmActiveAt(ps, j)) {
+                // True volume-tracking interior DVCM (F3: Wylie & Streeter / Bergant & Simpson)
                 auto& seg = ps.segments[static_cast<std::size_t>(j)];
                 const double H_vap_j = pipeGridVaporHeadFt(ps, j);
                 const double cavity_capacity_ft3 = dx_grid * ps.area;
-                const double segment_conductance = 2.0 * ps.area / B;
-                stepInteriorSegmentDvcm(
-                    seg,
-                    Hj,
-                    H_vap_j,
-                    cavity_capacity_ft3,
-                    dt_,
-                    segment_conductance);
 
-                if (seg.cavity_regime != CavityRegime::LiquidFull && Hj < H_vap_j) {
-                    Hj = H_vap_j;
-                    Vj = (C_P - H_vap_j) / B;
+                if (seg.cavity_volume_ft3 <= 0.0 && Hj >= H_vap_j) {
+                    seg.cavity_active = false;
+                    seg.cavity_volume_ft3 = 0.0;
+                    seg.cavity_regime = CavityRegime::LiquidFull;
+                    seg.cavity_consecutive_collapses = 0;
+                    seg.split_active = false;
+                    seg.V_in = Vj;
+                    seg.V_out = Vj;
+                } else {
+                    const bool was_active = seg.cavity_active || seg.cavity_volume_ft3 > 0.0;
+                    const double V_in_vap = (C_P - H_vap_j) / B;
+                    const double V_out_vap = (H_vap_j - C_M) / B;
+                    const double dV = dt_ * ps.area * (V_out_vap - V_in_vap);
+                    const double V_new = seg.cavity_volume_ft3 + dV;
+
+                    if (V_new > 0.0) {
+                        seg.cavity_volume_ft3 = std::min(cavity_capacity_ft3, V_new);
+                        seg.cavity_active = true;
+                        seg.cavity_regime = CavityRegime::CavityActive;
+                        seg.split_active = true;
+                        seg.V_in = V_in_vap;
+                        seg.V_out = V_out_vap;
+                        Hj = H_vap_j;
+                        Vj = 0.5 * (V_in_vap + V_out_vap);
+                    } else {
+                        // Cavity collapsed: liquid columns rejoin cleanly at V_c = 0.0
+                        seg.cavity_volume_ft3 = 0.0;
+                        seg.cavity_active = false;
+                        seg.cavity_regime = CavityRegime::LiquidFull;
+                        seg.split_active = false;
+                        if (was_active) {
+                            seg.cavity_collapsed_this_step = true;
+                            seg.cavity_collapse_count += 1;
+                            seg.cavity_consecutive_collapses += 1;
+                        }
+                        if (Hj < H_vap_j) Hj = H_vap_j;
+                        seg.V_in = Vj;
+                        seg.V_out = Vj;
+                    }
                 }
 
                 throwIfInvalidInteriorSegmentState(
@@ -1446,8 +1486,8 @@ void MOCSolver::stepMOC() {
                     Vj,
                     seg,
                     cavity_capacity_ft3);
-            } else if (cavitation_model_ == CavitationModel::LegacyClamp && ps.has_terrain_elevation) {
-                // LegacyClamp on terrain reaches: vapor floor uses local z[j], not node z.
+            } else if (cavitation_model_ == CavitationModel::LegacyClamp) {
+                // F4: apply local vapor floor at EVERY interior grid point regardless of slope.
                 const double H_vap_j = pipeGridVaporHeadFt(ps, j);
                 if (Hj < H_vap_j) {
                     Hj = H_vap_j;
@@ -1457,20 +1497,23 @@ void MOCSolver::stepMOC() {
 
             newH[i][j] = Hj;
             newV[i][j] = Vj;
+            prev_v_out_left = prev_v_out_self;
         }
 
         // ── Pipe-end boundary characteristics ────────────────────────────
         // C_P arrives at the downstream end  (from node N-2)
         // C_M arrives at the upstream end    (from node 1)
+        const double v_n2_for_cp = (N > 2) ? prev_v_out_left : ps.V[0];
+        const double v_1_for_cm  = (N > 2) ? prev_v_in_1 : ps.V[N - 1];
         double H_L_down, V_L_down, H_R_up, V_R_up;
         if (interpolation_mode_) {
             H_L_down = (1.0 - Cr) * ps.H[N-1] + Cr * ps.H[N-2];
-            V_L_down = (1.0 - Cr) * ps.V[N-1] + Cr * ps.V[N-2];
+            V_L_down = (1.0 - Cr) * ps.V[N-1] + Cr * v_n2_for_cp;
             H_R_up   = (1.0 - Cr) * ps.H[0]   + Cr * ps.H[1];
-            V_R_up   = (1.0 - Cr) * ps.V[0]   + Cr * ps.V[1];
+            V_R_up   = (1.0 - Cr) * ps.V[0]   + Cr * v_1_for_cm;
         } else {
-            H_L_down = ps.H[N-2]; V_L_down = ps.V[N-2];
-            H_R_up   = ps.H[1];   V_R_up   = ps.V[1];
+            H_L_down = ps.H[N-2]; V_L_down = v_n2_for_cp;
+            H_R_up   = ps.H[1];   V_R_up   = v_1_for_cm;
         }
 
         const double R_up = steadyFrictionResistance(ps, pipe_input, dx_char, V_L_down);
@@ -1541,6 +1584,111 @@ void MOCSolver::stepMOC() {
         };
 
         ns.cavity_collapsed_this_step = false;
+
+        // True volume-tracking two-face DVCM helper for inline devices (F3).
+        auto apply_device_dvcm = [&](
+            double C_up, double C_dn, double B_up, double B_dn,
+            double& H_up, double& H_dn,
+            auto&& solve_Q_for_H_dn,
+            auto&& solve_Q_for_H_up,
+            auto&& solve_Q_both_vap
+        ) {
+            const double H_up_cand = H_up;
+            const double H_dn_cand = H_dn;
+            const bool up_was = ns.up_cavity_volume_ft3 > 0.0;
+            const bool dn_was = ns.dn_cavity_volume_ft3 > 0.0;
+            const bool up_need = up_was || (H_up_cand < H_vap);
+            const bool dn_need = dn_was || (H_dn_cand < H_vap);
+
+            if (!up_need && !dn_need) {
+                ns.cavity_active = false;
+                ns.cavity_volume_ft3 = 0.0;
+                ns.cavity_regime = CavityRegime::LiquidFull;
+                ns.cavity_consecutive_collapses = 0;
+                return;
+            }
+
+            bool collapsed = false;
+            if (up_need && !dn_need) {
+                const double Q_dev = solve_Q_for_H_up(H_vap);
+                const double Q_in = (C_up - H_vap) / B_up;
+                const double V_new = ns.up_cavity_volume_ft3 + dt_ * (Q_dev - Q_in);
+                if (V_new > 0.0) {
+                    ns.up_cavity_volume_ft3 = V_new;
+                    H_up = H_vap;
+                    H_dn = C_dn + B_dn * Q_dev;
+                    if (H_dn < H_vap) {
+                        const double Q_b = solve_Q_both_vap();
+                        const double V_dn_new = ns.dn_cavity_volume_ft3 + dt_ * ((H_vap - C_dn) / B_dn - Q_b);
+                        if (V_dn_new > 0.0) {
+                            ns.dn_cavity_volume_ft3 = V_dn_new;
+                            H_dn = H_vap;
+                        }
+                    }
+                } else {
+                    ns.up_cavity_volume_ft3 = 0.0;
+                    if (up_was) collapsed = true;
+                    H_up = std::max(H_vap, H_up_cand);
+                    H_dn = std::max(H_vap, H_dn_cand);
+                }
+            } else if (!up_need && dn_need) {
+                const double Q_dev = solve_Q_for_H_dn(H_vap);
+                const double Q_out = (H_vap - C_dn) / B_dn;
+                const double V_new = ns.dn_cavity_volume_ft3 + dt_ * (Q_out - Q_dev);
+                if (V_new > 0.0) {
+                    ns.dn_cavity_volume_ft3 = V_new;
+                    H_dn = H_vap;
+                    H_up = C_up - B_up * Q_dev;
+                    if (H_up < H_vap) {
+                        const double Q_b = solve_Q_both_vap();
+                        const double V_up_new = ns.up_cavity_volume_ft3 + dt_ * (Q_b - (C_up - H_vap) / B_up);
+                        if (V_up_new > 0.0) {
+                            ns.up_cavity_volume_ft3 = V_up_new;
+                            H_up = H_vap;
+                        }
+                    }
+                } else {
+                    ns.dn_cavity_volume_ft3 = 0.0;
+                    if (dn_was) collapsed = true;
+                    H_up = std::max(H_vap, H_up_cand);
+                    H_dn = std::max(H_vap, H_dn_cand);
+                }
+            } else {
+                const double Q_b = solve_Q_both_vap();
+                const double V_up_new = ns.up_cavity_volume_ft3 + dt_ * (Q_b - (C_up - H_vap) / B_up);
+                const double V_dn_new = ns.dn_cavity_volume_ft3 + dt_ * ((H_vap - C_dn) / B_dn - Q_b);
+                const bool up_open = V_up_new > 0.0;
+                const bool dn_open = V_dn_new > 0.0;
+                ns.up_cavity_volume_ft3 = up_open ? V_up_new : 0.0;
+                ns.dn_cavity_volume_ft3 = dn_open ? V_dn_new : 0.0;
+                if (!up_open && up_was) collapsed = true;
+                if (!dn_open && dn_was) collapsed = true;
+                if (up_open && dn_open) {
+                    H_up = H_vap;
+                    H_dn = H_vap;
+                } else if (!up_open && !dn_open) {
+                    H_up = std::max(H_vap, H_up_cand);
+                    H_dn = std::max(H_vap, H_dn_cand);
+                } else if (!up_open && dn_open) {
+                    const double Q_dev = solve_Q_for_H_dn(H_vap);
+                    H_dn = H_vap;
+                    H_up = std::max(H_vap, C_up - B_up * Q_dev);
+                } else {
+                    const double Q_dev = solve_Q_for_H_up(H_vap);
+                    H_up = H_vap;
+                    H_dn = std::max(H_vap, C_dn + B_dn * Q_dev);
+                }
+            }
+
+            ns.cavity_volume_ft3 = ns.up_cavity_volume_ft3 + ns.dn_cavity_volume_ft3;
+            ns.cavity_active = (ns.cavity_volume_ft3 > 0.0);
+            ns.cavity_regime = ns.cavity_active ? CavityRegime::CavityActive : CavityRegime::LiquidFull;
+            if (collapsed) {
+                ns.cavity_collapsed_this_step = true;
+                ns.cavity_collapse_count += 1;
+                ns.cavity_consecutive_collapses += 1;
+            }
+        };
 
         switch (n.type) {
 
@@ -2025,91 +2173,15 @@ void MOCSolver::stepMOC() {
                 double H_up = C_up - B_up * Q;
                 double H_dn = C_dn + B_dn * Q;
 
-                double H_up_candidate = H_up;
-                double H_dn_candidate = H_dn;
-                double Q_candidate = Q;
-
                 if (cavitation_model_ == CavitationModel::DVCM) {
-                    constexpr double H_CAVITY_ENTER_TOL = 0.10 * PSI_TO_FT;
-                    constexpr double H_CAVITY_LEAVE_TOL = 0.50 * PSI_TO_FT;
-                    const bool enter_cavity = (H_up_candidate <= (H_vap - H_CAVITY_ENTER_TOL)) || (H_dn_candidate <= (H_vap - H_CAVITY_ENTER_TOL));
-                    const bool leave_cavity = (H_up_candidate >= (H_vap + H_CAVITY_LEAVE_TOL)) && (H_dn_candidate >= (H_vap + H_CAVITY_LEAVE_TOL));
-
-                    double H_up_clamped = H_up_candidate;
-                    double H_dn_clamped = H_dn_candidate;
-                    double Q_clamped = Q_candidate;
-
-                    if (H_dn_clamped < H_vap) {
-                        H_dn_clamped = H_vap;
-                        Q_clamped    = quadratic_Q(K_eq, B_up, C_up - H_vap);
-                        if (n.flipped) Q_clamped = std::min(0.0, Q_clamped);
-                        else           Q_clamped = std::max(0.0, Q_clamped);
-                        H_up_clamped = C_up - B_up * Q_clamped;
-                    }
-                    if (H_up_clamped < H_vap) {
-                        H_up_clamped = H_vap;
-                        Q_clamped    = quadratic_Q(K_eq, B_dn, H_vap - C_dn);
-                        if (n.flipped) Q_clamped = std::min(0.0, Q_clamped);
-                        else           Q_clamped = std::max(0.0, Q_clamped);
-                        H_dn_clamped = C_dn + B_dn * Q_clamped;
-                    }
-                    const double flow_in_vap = (C_up - H_vap) / B_up;
-                    const double flow_out_vap = (H_vap - C_dn) / B_dn;
-                    const double imbalance_cfs = std::abs(flow_in_vap - flow_out_vap);
-
-                    const double cavity_capacity_ft3 = 0.5 * pipes_[bIn].area * pipes_[bIn].L + 0.5 * pipes_[bOut].area * pipes_[bOut].L;
-                    const double max_step_delta_ft3 = 0.25 * cavity_capacity_ft3;
-                    const double bounded_step_delta_ft3 = std::min(imbalance_cfs * dt_, max_step_delta_ft3);
-
-                    ns.cavity_collapsed_this_step = false;
-
-                    switch (ns.cavity_regime) {
-                        case CavityRegime::LiquidFull:
-                            if (enter_cavity) {
-                                ns.cavity_regime = CavityRegime::CavityActive;
-                                ns.cavity_active = true;
-                                ns.cavity_volume_ft3 = std::min(
-                                    cavity_capacity_ft3,
-                                    std::max(0.0, ns.cavity_volume_ft3 + bounded_step_delta_ft3));
-                            } else {
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = 0.0;
-                                ns.cavity_consecutive_collapses = 0;
-                            }
-                            break;
-                        case CavityRegime::CavityActive:
-                            if (leave_cavity) {
-                                ns.cavity_regime = CavityRegime::CollapseTransition;
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = std::max(0.0, ns.cavity_volume_ft3 - bounded_step_delta_ft3);
-                                ns.cavity_collapsed_this_step = true;
-                                ns.cavity_collapse_count += 1;
-                                ns.cavity_consecutive_collapses += 1;
-                            } else {
-                                ns.cavity_active = true;
-                                ns.cavity_volume_ft3 = std::min(
-                                    cavity_capacity_ft3,
-                                    std::max(0.0, ns.cavity_volume_ft3 + bounded_step_delta_ft3));
-                            }
-                            break;
-                        case CavityRegime::CollapseTransition:
-                            if (ns.cavity_volume_ft3 <= bounded_step_delta_ft3 &&
-                                H_up_candidate >= (H_vap - H_CAVITY_ENTER_TOL) &&
-                                H_dn_candidate >= (H_vap - H_CAVITY_ENTER_TOL)) {
-                                ns.cavity_regime = CavityRegime::LiquidFull;
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = 0.0;
-                                ns.cavity_consecutive_collapses = 0;
-                            } else {
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = std::max(0.0, ns.cavity_volume_ft3 - bounded_step_delta_ft3);
-                            }
-                            break;
-                    }
-                }
-
-                if (cavitation_model_ == CavitationModel::LegacyClamp ||
-                    (cavitation_model_ == CavitationModel::DVCM && ns.cavity_regime != CavityRegime::LiquidFull)) {
+                    auto clamp_cv = [&](double q_val) { return n.flipped ? std::min(0.0, q_val) : std::max(0.0, q_val); };
+                    apply_device_dvcm(
+                        C_up, C_dn, B_up, B_dn, H_up, H_dn,
+                        [&](double h_dn_f) { return clamp_cv(quadratic_Q(K_eq, B_up, C_up - h_dn_f)); },
+                        [&](double h_up_f) { return clamp_cv(quadratic_Q(K_eq, B_dn, h_up_f - C_dn)); },
+                        [&]() { return 0.0; }
+                    );
+                } else {
                     if (H_dn < H_vap) {
                         H_dn = H_vap;
                         Q    = quadratic_Q(K_eq, B_up, C_up - H_vap);
@@ -2166,87 +2238,14 @@ void MOCSolver::stepMOC() {
                     double H_up = C_up - Bi * Q;
                     double H_dn = C_dn + Bo * Q;
 
-                    double H_up_candidate = H_up;
-                    double H_dn_candidate = H_dn;
-                    double Q_candidate = Q;
-
                     if (cavitation_model_ == CavitationModel::DVCM) {
-                        constexpr double H_CAVITY_ENTER_TOL = 0.10 * PSI_TO_FT;
-                        constexpr double H_CAVITY_LEAVE_TOL = 0.50 * PSI_TO_FT;
-                        const bool enter_cavity = (H_up_candidate <= (H_vap - H_CAVITY_ENTER_TOL)) || (H_dn_candidate <= (H_vap - H_CAVITY_ENTER_TOL));
-                        const bool leave_cavity = (H_up_candidate >= (H_vap + H_CAVITY_LEAVE_TOL)) && (H_dn_candidate >= (H_vap + H_CAVITY_LEAVE_TOL));
-
-                        double H_up_clamped = H_up_candidate;
-                        double H_dn_clamped = H_dn_candidate;
-                        double Q_clamped = Q_candidate;
-
-                        if (H_dn_clamped < H_vap) {
-                            H_dn_clamped = H_vap;
-                            Q_clamped    = quadratic_Q(K_eq, Bi, C_up - H_vap);
-                            H_up_clamped = C_up - Bi * Q_clamped;
-                        }
-                        if (H_up_clamped < H_vap) {
-                            H_up_clamped = H_vap;
-                            Q_clamped    = quadratic_Q(K_eq, Bo, H_vap - C_dn);
-                            H_dn_clamped = C_dn + Bo * Q_clamped;
-                        }
-                        const double flow_in_vap = (C_up - H_vap) / Bi;
-                        const double flow_out_vap = (H_vap - C_dn) / Bo;
-                        const double imbalance_cfs = std::abs(flow_in_vap - flow_out_vap);
-
-                        const double cavity_capacity_ft3 = 0.5 * pipes_[bIn].area * pipes_[bIn].L + 0.5 * pipes_[bOut].area * pipes_[bOut].L;
-                        const double max_step_delta_ft3 = 0.25 * cavity_capacity_ft3;
-                        const double bounded_step_delta_ft3 = std::min(imbalance_cfs * dt_, max_step_delta_ft3);
-
-                        ns.cavity_collapsed_this_step = false;
-
-                        switch (ns.cavity_regime) {
-                            case CavityRegime::LiquidFull:
-                                if (enter_cavity) {
-                                    ns.cavity_regime = CavityRegime::CavityActive;
-                                    ns.cavity_active = true;
-                                    ns.cavity_volume_ft3 = std::min(
-                                        cavity_capacity_ft3,
-                                        std::max(0.0, ns.cavity_volume_ft3 + bounded_step_delta_ft3));
-                                } else {
-                                    ns.cavity_active = false;
-                                    ns.cavity_volume_ft3 = 0.0;
-                                    ns.cavity_consecutive_collapses = 0;
-                                }
-                                break;
-                            case CavityRegime::CavityActive:
-                                if (leave_cavity) {
-                                    ns.cavity_regime = CavityRegime::CollapseTransition;
-                                    ns.cavity_active = false;
-                                    ns.cavity_volume_ft3 = std::max(0.0, ns.cavity_volume_ft3 - bounded_step_delta_ft3);
-                                    ns.cavity_collapsed_this_step = true;
-                                    ns.cavity_collapse_count += 1;
-                                    ns.cavity_consecutive_collapses += 1;
-                                } else {
-                                    ns.cavity_active = true;
-                                    ns.cavity_volume_ft3 = std::min(
-                                        cavity_capacity_ft3,
-                                        std::max(0.0, ns.cavity_volume_ft3 + bounded_step_delta_ft3));
-                                }
-                                break;
-                            case CavityRegime::CollapseTransition:
-                                if (ns.cavity_volume_ft3 <= bounded_step_delta_ft3 &&
-                                    H_up_candidate >= (H_vap - H_CAVITY_ENTER_TOL) &&
-                                    H_dn_candidate >= (H_vap - H_CAVITY_ENTER_TOL)) {
-                                    ns.cavity_regime = CavityRegime::LiquidFull;
-                                    ns.cavity_active = false;
-                                    ns.cavity_volume_ft3 = 0.0;
-                                    ns.cavity_consecutive_collapses = 0;
-                                } else {
-                                    ns.cavity_active = false;
-                                    ns.cavity_volume_ft3 = std::max(0.0, ns.cavity_volume_ft3 - bounded_step_delta_ft3);
-                                }
-                                break;
-                        }
-                    }
-
-                    if (cavitation_model_ == CavitationModel::LegacyClamp ||
-                        (cavitation_model_ == CavitationModel::DVCM && ns.cavity_regime != CavityRegime::LiquidFull)) {
+                        apply_device_dvcm(
+                            C_up, C_dn, Bi, Bo, H_up, H_dn,
+                            [&](double h_dn_f) { return quadratic_Q(K_eq, Bi, C_up - h_dn_f); },
+                            [&](double h_up_f) { return quadratic_Q(K_eq, Bo, h_up_f - C_dn); },
+                            [&]() { return 0.0; }
+                        );
+                    } else {
                         if (H_dn < H_vap) {
                             H_dn = H_vap;
                             Q    = quadratic_Q(K_eq, Bi, C_up - H_vap);
@@ -2398,87 +2397,14 @@ void MOCSolver::stepMOC() {
                 double H_up = C_up - B_up * Q;
                 double H_dn = C_dn + B_dn * Q;
 
-                double H_up_candidate = H_up;
-                double H_dn_candidate = H_dn;
-                double Q_candidate = Q;
-
                 if (cavitation_model_ == CavitationModel::DVCM) {
-                    constexpr double H_CAVITY_ENTER_TOL = 0.10 * PSI_TO_FT;
-                    constexpr double H_CAVITY_LEAVE_TOL = 0.50 * PSI_TO_FT;
-                    const bool enter_cavity = (H_up_candidate <= (H_vap - H_CAVITY_ENTER_TOL)) || (H_dn_candidate <= (H_vap - H_CAVITY_ENTER_TOL));
-                    const bool leave_cavity = (H_up_candidate >= (H_vap + H_CAVITY_LEAVE_TOL)) && (H_dn_candidate >= (H_vap + H_CAVITY_LEAVE_TOL));
-
-                    double H_up_clamped = H_up_candidate;
-                    double H_dn_clamped = H_dn_candidate;
-                    double Q_clamped = Q_candidate;
-
-                    if (H_dn_clamped < H_vap) {
-                        H_dn_clamped = H_vap;
-                        Q_clamped    = quadratic_Q(K_eq, B_up, C_up - H_vap);
-                        H_up_clamped = C_up - B_up * Q_clamped;
-                    }
-                    if (H_up_clamped < H_vap) {
-                        H_up_clamped = H_vap;
-                        Q_clamped    = quadratic_Q(K_eq, B_dn, H_vap - C_dn);
-                        H_dn_clamped = C_dn + B_dn * Q_clamped;
-                    }
-                    const double flow_in_vap = (C_up - H_vap) / B_up;
-                    const double flow_out_vap = (H_vap - C_dn) / B_dn;
-                    const double imbalance_cfs = std::abs(flow_in_vap - flow_out_vap);
-
-                    const double cavity_capacity_ft3 = 0.5 * pipes_[bIn].area * pipes_[bIn].L + 0.5 * pipes_[bOut].area * pipes_[bOut].L;
-                    const double max_step_delta_ft3 = 0.25 * cavity_capacity_ft3;
-                    const double bounded_step_delta_ft3 = std::min(imbalance_cfs * dt_, max_step_delta_ft3);
-
-                    ns.cavity_collapsed_this_step = false;
-
-                    switch (ns.cavity_regime) {
-                        case CavityRegime::LiquidFull:
-                            if (enter_cavity) {
-                                ns.cavity_regime = CavityRegime::CavityActive;
-                                ns.cavity_active = true;
-                                ns.cavity_volume_ft3 = std::min(
-                                    cavity_capacity_ft3,
-                                    std::max(0.0, ns.cavity_volume_ft3 + bounded_step_delta_ft3));
-                            } else {
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = 0.0;
-                                ns.cavity_consecutive_collapses = 0;
-                            }
-                            break;
-                        case CavityRegime::CavityActive:
-                            if (leave_cavity) {
-                                ns.cavity_regime = CavityRegime::CollapseTransition;
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = std::max(0.0, ns.cavity_volume_ft3 - bounded_step_delta_ft3);
-                                ns.cavity_collapsed_this_step = true;
-                                ns.cavity_collapse_count += 1;
-                                ns.cavity_consecutive_collapses += 1;
-                            } else {
-                                ns.cavity_active = true;
-                                ns.cavity_volume_ft3 = std::min(
-                                    cavity_capacity_ft3,
-                                    std::max(0.0, ns.cavity_volume_ft3 + bounded_step_delta_ft3));
-                            }
-                            break;
-                        case CavityRegime::CollapseTransition:
-                            if (ns.cavity_volume_ft3 <= bounded_step_delta_ft3 &&
-                                H_up_candidate >= (H_vap - H_CAVITY_ENTER_TOL) &&
-                                H_dn_candidate >= (H_vap - H_CAVITY_ENTER_TOL)) {
-                                ns.cavity_regime = CavityRegime::LiquidFull;
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = 0.0;
-                                ns.cavity_consecutive_collapses = 0;
-                            } else {
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = std::max(0.0, ns.cavity_volume_ft3 - bounded_step_delta_ft3);
-                            }
-                            break;
-                    }
-                }
-
-                if (cavitation_model_ == CavitationModel::LegacyClamp ||
-                    (cavitation_model_ == CavitationModel::DVCM && ns.cavity_regime != CavityRegime::LiquidFull)) {
+                    apply_device_dvcm(
+                        C_up, C_dn, B_up, B_dn, H_up, H_dn,
+                        [&](double h_dn_f) { return quadratic_Q(K_eq, B_up, C_up - h_dn_f); },
+                        [&](double h_up_f) { return quadratic_Q(K_eq, B_dn, h_up_f - C_dn); },
+                        [&]() { return 0.0; }
+                    );
+                } else {
                     if (H_dn < H_vap) {
                         H_dn = H_vap;
                         Q    = quadratic_Q(K_eq, B_up, C_up - H_vap);
@@ -2494,9 +2420,8 @@ void MOCSolver::stepMOC() {
                 set_port(pUp, H_up);
                 set_port(pDn, H_dn);
             } else if (ns.has_resolved_ports && ns.up_port.pipe_idx >= 0) {
-                // Orientation-free terminal valve discharging to atmosphere / tailwater (F8/F5):
-                //   H_up = C_up - Bc * Q
-                //   H_up - H_out = (K_eq0 / tau^2) * Q * |Q|
+                // Orientation-free terminal valve discharging to atmosphere / tailwater (F8/F5)
+                // with true volume-tracking DVCM on its upstream face (F3).
                 const DevicePort pUp = ns.up_port;
                 const double C_up = port_C(pUp);
                 const double Bc = port_Bc(pUp);
@@ -2511,7 +2436,39 @@ void MOCSolver::stepMOC() {
                     if (Q < 0.0) Q = 0.0;
                     H_up = C_up - Bc * Q;
                 }
-                if (H_up < H_vap) {
+                if (cavitation_model_ == CavitationModel::DVCM) {
+                    const bool up_was = ns.up_cavity_volume_ft3 > 0.0;
+                    if (up_was || H_up < H_vap) {
+                        const double Q_in = (C_up - H_vap) / Bc;
+                        const double Q_out_val = (tau > 1e-6 && H_vap > H_out)
+                            ? std::sqrt((H_vap - H_out) / std::max(ns.terminal_valve_k_eq0 / (tau * tau), 1e-12))
+                            : 0.0;
+                        const double V_new = ns.up_cavity_volume_ft3 + dt_ * (Q_out_val - Q_in);
+                        if (V_new > 0.0) {
+                            ns.up_cavity_volume_ft3 = V_new;
+                            ns.cavity_volume_ft3 = V_new;
+                            ns.cavity_active = true;
+                            ns.cavity_regime = CavityRegime::CavityActive;
+                            H_up = H_vap;
+                        } else {
+                            ns.up_cavity_volume_ft3 = 0.0;
+                            ns.cavity_volume_ft3 = 0.0;
+                            ns.cavity_active = false;
+                            ns.cavity_regime = CavityRegime::LiquidFull;
+                            if (up_was) {
+                                ns.cavity_collapsed_this_step = true;
+                                ns.cavity_collapse_count += 1;
+                                ns.cavity_consecutive_collapses += 1;
+                            }
+                            if (H_up < H_vap) H_up = H_vap;
+                        }
+                    } else {
+                        ns.cavity_active = false;
+                        ns.cavity_volume_ft3 = 0.0;
+                        ns.cavity_regime = CavityRegime::LiquidFull;
+                        ns.cavity_consecutive_collapses = 0;
+                    }
+                } else if (H_up < H_vap) {
                     H_up = H_vap;
                 }
                 set_port(pUp, H_up);
@@ -2709,74 +2666,16 @@ void MOCSolver::stepMOC() {
                 H_up = C_up - B_in_eq  * Q;
                 H_dn = C_dn + B_out_eq * Q;
 
-                double H_up_candidate = H_up;
-                double H_dn_candidate = H_dn;
-                double Q_candidate = Q;
-
                 if (cavitation_model_ == CavitationModel::DVCM) {
-                    constexpr double H_CAVITY_ENTER_TOL = 0.10 * PSI_TO_FT;
-                    constexpr double H_CAVITY_LEAVE_TOL = 0.50 * PSI_TO_FT;
-                    const bool enter_cavity = (H_up_candidate <= (H_vap - H_CAVITY_ENTER_TOL)) || (H_dn_candidate <= (H_vap - H_CAVITY_ENTER_TOL));
-                    const bool leave_cavity = (H_up_candidate >= (H_vap + H_CAVITY_LEAVE_TOL)) && (H_dn_candidate >= (H_vap + H_CAVITY_LEAVE_TOL));
-
-                    const double flow_in_vap = (C_up - H_vap) / B_in_eq;
-                    const double flow_out_vap = (H_vap - C_dn) / B_out_eq;
-                    const double imbalance_cfs = std::abs(flow_in_vap - flow_out_vap);
-
-                    const double cavity_capacity_ft3 = 0.5 * pipes_[bIn].area * pipes_[bIn].L + 0.5 * pipes_[bOut].area * pipes_[bOut].L;
-                    const double max_step_delta_ft3 = 0.25 * cavity_capacity_ft3;
-                    const double bounded_step_delta_ft3 = std::min(imbalance_cfs * dt_, max_step_delta_ft3);
-
-                    ns.cavity_collapsed_this_step = false;
-
-                    switch (ns.cavity_regime) {
-                        case CavityRegime::LiquidFull:
-                            if (enter_cavity) {
-                                ns.cavity_regime = CavityRegime::CavityActive;
-                                ns.cavity_active = true;
-                                ns.cavity_volume_ft3 = std::min(
-                                    cavity_capacity_ft3,
-                                    std::max(0.0, ns.cavity_volume_ft3 + bounded_step_delta_ft3));
-                            } else {
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = 0.0;
-                                ns.cavity_consecutive_collapses = 0;
-                            }
-                            break;
-                        case CavityRegime::CavityActive:
-                            if (leave_cavity) {
-                                ns.cavity_regime = CavityRegime::CollapseTransition;
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = std::max(0.0, ns.cavity_volume_ft3 - bounded_step_delta_ft3);
-                                ns.cavity_collapsed_this_step = true;
-                                ns.cavity_collapse_count += 1;
-                                ns.cavity_consecutive_collapses += 1;
-                            } else {
-                                ns.cavity_active = true;
-                                ns.cavity_volume_ft3 = std::min(
-                                    cavity_capacity_ft3,
-                                    std::max(0.0, ns.cavity_volume_ft3 + bounded_step_delta_ft3));
-                            }
-                            break;
-                        case CavityRegime::CollapseTransition:
-                            if (ns.cavity_volume_ft3 <= bounded_step_delta_ft3 &&
-                                H_up_candidate >= (H_vap - H_CAVITY_ENTER_TOL) &&
-                                H_dn_candidate >= (H_vap - H_CAVITY_ENTER_TOL)) {
-                                ns.cavity_regime = CavityRegime::LiquidFull;
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = 0.0;
-                                ns.cavity_consecutive_collapses = 0;
-                            } else {
-                                ns.cavity_active = false;
-                                ns.cavity_volume_ft3 = std::max(0.0, ns.cavity_volume_ft3 - bounded_step_delta_ft3);
-                            }
-                            break;
-                    }
-                }
-
-                if (cavitation_model_ == CavitationModel::LegacyClamp ||
-                    (cavitation_model_ == CavitationModel::DVCM && ns.cavity_regime != CavityRegime::LiquidFull)) {
-                    double alpha = ns.input.current_speed / 100.0;
+                    const double alpha = ns.input.current_speed / 100.0;
+                    apply_device_dvcm(
+                        C_up, C_dn, B_in_eq, B_out_eq, H_up, H_dn,
+                        [&](double h_dn_f) { return solve_Q_1D(alpha, (C_up - h_dn_f) / H_D, B_in_eq * Q_D_cfs / H_D); },
+                        [&](double h_up_f) { return solve_Q_1D(alpha, (h_up_f - C_dn) / H_D, B_out_eq * Q_D_cfs / H_D); },
+                        [&]() { return solve_Q_1D(alpha, 0.0, 0.0); }
+                    );
+                } else {
+                    const double alpha = ns.input.current_speed / 100.0;
                     if (H_dn < H_vap) {
                         H_dn = H_vap;
                         Q = solve_Q_1D(alpha, (C_up - H_vap) / H_D, B_in_eq * Q_D_cfs / H_D);
@@ -2906,72 +2805,40 @@ void MOCSolver::stepMOC() {
             double H_P = H_candidate;
 
             if (cavitation_model_ == CavitationModel::DVCM) {
-                constexpr double H_CAVITY_ENTER_TOL = 0.10 * PSI_TO_FT;
-                constexpr double H_CAVITY_LEAVE_TOL = 0.50 * PSI_TO_FT;
-                const bool enter_cavity = H_candidate <= (H_vap - H_CAVITY_ENTER_TOL);
-                const bool leave_cavity = H_candidate >= (H_vap + H_CAVITY_LEAVE_TOL);
-                double cavity_capacity_ft3 = 0.0;
-                for (int pi : in_pipes) {
-                    cavity_capacity_ft3 += 0.5 * pipes_[pi].area * pipes_[pi].L;
-                }
-                for (int pi : out_pipes) {
-                    cavity_capacity_ft3 += 0.5 * pipes_[pi].area * pipes_[pi].L;
-                }
-                const double imbalance_cfs = std::abs(sum_AB * (H_candidate - H_vap));
-                const double max_step_delta_ft3 = 0.25 * cavity_capacity_ft3;
-                const double bounded_step_delta_ft3 = std::min(imbalance_cfs * dt_, max_step_delta_ft3);
-
-                switch (ns.cavity_regime) {
-                    case CavityRegime::LiquidFull:
-                        if (enter_cavity) {
-                            ns.cavity_regime = CavityRegime::CavityActive;
-                            ns.cavity_active = true;
-                            ns.cavity_volume_ft3 = std::min(
-                                cavity_capacity_ft3,
-                                std::max(0.0, ns.cavity_volume_ft3 + bounded_step_delta_ft3));
-                        } else {
-                            ns.cavity_active = false;
-                            ns.cavity_volume_ft3 = 0.0;
-                            ns.cavity_consecutive_collapses = 0;
-                        }
-                        break;
-                    case CavityRegime::CavityActive:
-                        if (leave_cavity) {
-                            ns.cavity_regime = CavityRegime::CollapseTransition;
-                            ns.cavity_active = false;
-                            ns.cavity_volume_ft3 = std::max(0.0, ns.cavity_volume_ft3 - bounded_step_delta_ft3);
+                // True volume-tracking junction DVCM (F3: Wylie & Streeter / Bergant & Simpson):
+                // hold H = H_vap strictly while V_c > 0, and return to liquid-full only when V_c <= 0.
+                const bool was_active = ns.cavity_active || ns.cavity_volume_ft3 > 0.0;
+                if (!was_active && H_candidate >= H_vap) {
+                    ns.cavity_active = false;
+                    ns.cavity_volume_ft3 = 0.0;
+                    ns.cavity_regime = CavityRegime::LiquidFull;
+                    ns.cavity_consecutive_collapses = 0;
+                } else {
+                    const double q_dem_at_vap = use_pdd ? 0.0 : Q_dem;
+                    const double q_net_out_cfs = sum_AB * H_vap - sum_AB_C + q_dem_at_vap;
+                    const double V_new = ns.cavity_volume_ft3 + dt_ * q_net_out_cfs;
+                    if (V_new > 0.0) {
+                        ns.cavity_volume_ft3 = V_new;
+                        ns.cavity_active = true;
+                        ns.cavity_regime = CavityRegime::CavityActive;
+                        H_P = H_vap;
+                        if (use_pdd) actual_demand_gpm = 0.0;
+                    } else {
+                        ns.cavity_volume_ft3 = 0.0;
+                        ns.cavity_active = false;
+                        ns.cavity_regime = CavityRegime::LiquidFull;
+                        if (was_active) {
                             ns.cavity_collapsed_this_step = true;
                             ns.cavity_collapse_count += 1;
                             ns.cavity_consecutive_collapses += 1;
-                        } else {
-                            ns.cavity_active = true;
-                            ns.cavity_volume_ft3 = std::min(
-                                cavity_capacity_ft3,
-                                std::max(0.0, ns.cavity_volume_ft3 + bounded_step_delta_ft3));
                         }
-                        break;
-                    case CavityRegime::CollapseTransition:
-                        if (ns.cavity_volume_ft3 <= bounded_step_delta_ft3 &&
-                            H_candidate >= (H_vap - H_CAVITY_ENTER_TOL)) {
-                            ns.cavity_regime = CavityRegime::LiquidFull;
-                            ns.cavity_active = false;
-                            ns.cavity_volume_ft3 = 0.0;
-                            ns.cavity_consecutive_collapses = 0;
-                        } else {
-                            ns.cavity_active = false;
-                            ns.cavity_volume_ft3 = std::max(0.0, ns.cavity_volume_ft3 - bounded_step_delta_ft3);
-                        }
-                        break;
+                        if (H_P < H_vap) H_P = H_vap;
+                    }
                 }
+            } else {
+                // LegacyClamp: simple vapor-head floor without volume tracking.
+                if (H_P < H_vap) H_P = H_vap;
             }
-            // Cavitation limit: clamp HGL to vapor pressure.
-            // NOTE: This is a simplified, first-order cavitation model. It detects
-            // when the local pressure reaches vapor pressure, but it does not
-            // integrate or track vapor cavity volume over time. Severe column
-            // separation events resulting in high-pressure spikes upon cavity
-            // collapse (water column collision) are not modeled. For such scenarios,
-            // a full Discrete Vapor Cavity Model (DVCM) is recommended.
-            if (H_P < H_vap) H_P = H_vap;
 
             for (int pi : in_pipes)  set_downstream(pi, H_P);
             for (int pi : out_pipes) set_upstream  (pi, H_P);
@@ -2990,9 +2857,7 @@ void MOCSolver::stepMOC() {
         pipes_[i].V.swap(newV[i]);
     }
 
-    // Update cavity-state scaffolding from the committed hydraulic state.
-    // This tracks transitions only; cavity volume remains a placeholder until
-    // DVCM integration is implemented in a later phase.
+    // Update cavity-state tracking for non-DVCM nodes (or LegacyClamp mode)
     const double P_vapor = p_vapor_ / psi_to_ft_;
     for (int ni = 0; ni < static_cast<int>(nodes_.size()); ++ni) {
         auto& ns = nodes_[ni];
@@ -3003,7 +2868,7 @@ void MOCSolver::stepMOC() {
             n.type == NodeType::InflowNode ||
             n.type == NodeType::OutflowNode ||
             ((n.type == NodeType::Valve || n.type == NodeType::Turbine || n.type == NodeType::CheckValve || n.type == NodeType::Pump) &&
-             ns.has_resolved_ports && ns.dn_port.pipe_idx >= 0);
+             ns.has_resolved_ports && ns.up_port.pipe_idx >= 0);
         if (cavitation_model_ == CavitationModel::DVCM && is_dvcm_supported) {
             if (!ns.cavity_active) {
                 ns.cavity_volume_ft3 = std::max(ns.cavity_volume_ft3, 0.0);

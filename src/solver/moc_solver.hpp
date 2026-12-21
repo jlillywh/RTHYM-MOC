@@ -299,6 +299,11 @@ struct PipeSegmentState {
     int cavity_collapse_count = 0;
     int cavity_consecutive_collapses = 0;
     CavityRegime cavity_regime = CavityRegime::LiquidFull;
+    // Split-column velocities at an active interior DVCM cavity (F3):
+    // V_in feeds C- going upstream; V_out feeds C+ going downstream.
+    bool   split_active = false;
+    double V_in  = 0.0;
+    double V_out = 0.0;
 };
 
 // ── Internal pipe runtime state ──────────────────────────────────────────────
@@ -363,9 +368,11 @@ struct NodeState {
         double valve_position = 1.0;     // 1.0 = fully open, 0.0 = fully closed
         double valve_velocity = 0.0;     // rate of closure/opening (1/s)
         bool is_closing = false;         // true if closure is in progress
-    // Cavitation scaffolding state (Phase 1; no DVCM physics yet)
+    // True volume-tracking DVCM state (F3)
     bool cavity_active = false;
     double cavity_volume_ft3 = 0.0;
+    double up_cavity_volume_ft3 = 0.0; // Upstream-face vapor cavity volume for 2-port/terminal devices
+    double dn_cavity_volume_ft3 = 0.0; // Downstream-face vapor cavity volume for 2-port devices
     bool cavity_collapsed_this_step = false;
     int cavity_collapse_count = 0;
     int cavity_consecutive_collapses = 0;
