@@ -126,6 +126,7 @@ struct NodeInput {
     double  loss_coeff_in       = 0.7;   // C_in  orifice discharge coeff for inflow (water entering)
     double  loss_coeff_out      = 0.7;   // C_out orifice discharge coeff for outflow (water leaving)
     bool    flipped             = false; // check valve direction flipped
+    std::string upstream_pipe;           // Optional explicit upstream pipe id for orientation-free inline devices (F5)
 };
 
 enum class FrictionFormula {
@@ -349,6 +350,12 @@ struct PipeState {
     std::vector<int> interior_dvcm_indices; // sparse watchpoints; empty → all interior j
 };
 
+// Orientation-free attachment port for inline devices (F5)
+struct DevicePort {
+    int  pipe_idx    = -1;
+    bool is_pipe_end = true; // true: pipe.to_id == node (index N-1, C_P); false: pipe.from_id == node (index 0, C_M)
+};
+
 // ── Internal node runtime state ──────────────────────────────────────────────
 
 struct NodeState {
@@ -401,6 +408,10 @@ struct NodeState {
 
     std::vector<int> inflow_pipes;
     std::vector<int> outflow_pipes;
+    // Resolved orientation-free upstream/downstream ports for inline devices (F5)
+    bool       has_resolved_ports = false;
+    DevicePort up_port;
+    DevicePort dn_port;
 };
 
 // ── Main MOC solver class ────────────────────────────────────────────────────
@@ -578,6 +589,8 @@ private:
     std::vector<ResolvedSchedule> resolved_head_schedules_;
 
     void evaluateControlRules(double t_now);
+    void resolveDevicePorts();
+    double portHeadFt(const DevicePort& dp) const;
 
     double get_node_head_by_idx(int idx) const;
     double get_node_pressure_by_idx(int idx) const;

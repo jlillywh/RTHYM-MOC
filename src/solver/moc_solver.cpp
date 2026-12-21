@@ -336,25 +336,17 @@ GridReport MOCSolver::get_grid_report(double dt) {
     return report;
 }
 
+double MOCSolver::portHeadFt(const DevicePort& dp) const {
+    const auto& ps = pipes_[dp.pipe_idx];
+    return dp.is_pipe_end ? ps.H.back() : ps.H.front();
+}
+
 double MOCSolver::get_node_head(const std::string& id) const {
     auto it = node_idx_map_.find(id);
     if (it == node_idx_map_.end()) {
         throw std::invalid_argument("Node not found: " + id);
     }
-    const auto& ns = nodes_[it->second];
-    const auto& n = ns.input;
-
-    const auto& in_p_it = node_inflow_pipes_.find(n.id);
-    const auto& out_p_it = node_outflow_pipes_.find(n.id);
-    const auto& in_p = (in_p_it != node_inflow_pipes_.end()) ? in_p_it->second : std::vector<int>{};
-    const auto& out_p = (out_p_it != node_outflow_pipes_.end()) ? out_p_it->second : std::vector<int>{};
-
-    if (!in_p.empty()) {
-        return pipes_[in_p[0]].H.back();
-    } else if (!out_p.empty()) {
-        return pipes_[out_p[0]].H.front();
-    }
-    return getInitialHead(ns);
+    return get_node_head_by_idx(it->second);
 }
 
 double MOCSolver::get_node_pressure(const std::string& id) const {
@@ -363,11 +355,18 @@ double MOCSolver::get_node_pressure(const std::string& id) const {
         throw std::invalid_argument("Node not found: " + id);
     }
     const auto& ns = nodes_[it->second];
-    return (get_node_head(id) - ns.input.elevation) / psi_to_ft_;
+    return (get_node_head_by_idx(it->second) - ns.input.elevation) / psi_to_ft_;
 }
 
 double MOCSolver::get_node_head_by_idx(int idx) const {
     const auto& ns = nodes_[idx];
+    const auto& n = ns.input;
+    if (ns.has_resolved_ports && ns.up_port.pipe_idx >= 0) {
+        if ((n.type == NodeType::PRV || n.type == NodeType::PBV) && ns.dn_port.pipe_idx >= 0) {
+            return portHeadFt(ns.dn_port);
+        }
+        return portHeadFt(ns.up_port);
+    }
     if (!ns.inflow_pipes.empty()) {
         return pipes_[ns.inflow_pipes[0]].H.back();
     } else if (!ns.outflow_pipes.empty()) {
@@ -1016,11 +1015,14 @@ void MOCSolver::initGrid() {
         control_rule_states_.push_back(state);
     }
 
-    // Populate O(1) indices directly in NodeState and calibrate terminal valves (F8/F5)
+    // Populate O(1) indices directly in NodeState and resolve orientation-free device ports (F5/F8)
     for (int i = 0; i < static_cast<int>(nodes_.size()); ++i) {
         auto& ns = nodes_[i];
         ns.inflow_pipes = node_inflow_pipes_[ns.input.id];
         ns.outflow_pipes = node_outflow_pipes_[ns.input.id];
+        ns.has_resolved_ports = false;
+        ns.up_port = DevicePort{-1, true};
+        ns.dn_port = DevicePort{-1, false};
         ns.envelope_initialized = false;
         ns.min_head_ft = 0.0;
         ns.max_head_ft = 0.0;
@@ -1028,34 +1030,9 @@ void MOCSolver::initGrid() {
         ns.max_pressure_psi = 0.0;
         ns.min_head_time_s = 0.0;
         ns.max_head_time_s = 0.0;
-
         ns.terminal_valve_k_eq0 = 0.0;
-        if ((ns.input.type == NodeType::Valve || ns.input.type == NodeType::Turbine) &&
-            ns.inflow_pipes.size() == 1 && ns.outflow_pipes.empty()) {
-            const int bIn = ns.inflow_pipes[0];
-            const auto& ps = pipes_[bIn];
-            const double H_in0 = ps.H.back();
-            const double Q0_cfs = std::abs(ps.V.back()) * ps.area;
-            const double H_out = ns.input.elevation + std::max(0.0, ns.input.tailwater_depth);
-            const double tau0 = std::clamp(ns.input.current_setting / 100.0, 1e-6, 1.0);
-            const double diam_ft = std::max(ns.input.diameter, 1e-2) / 12.0;
-            const double A_v = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
-
-            if (ns.input.design_head > 0.0 && ns.input.design_flow > 0.0) {
-                const double q_d = ns.input.design_flow * GPM_TO_CFS;
-                ns.terminal_valve_k_eq0 = ns.input.design_head / std::max(q_d * q_d, 1e-12);
-            } else if (ns.input.k_open > 0.0) {
-                ns.terminal_valve_k_eq0 = ns.input.k_open / (2.0 * G_FT_S2 * A_v * A_v);
-            } else if (Q0_cfs > 1e-9 && (H_in0 - H_out) > 1e-6) {
-                // Calibrate open-valve orifice resistance so Q(t) = tau * Q0 * sqrt((H - H_out) / dH0)
-                ns.terminal_valve_k_eq0 = ((H_in0 - H_out) / (Q0_cfs * Q0_cfs)) * (tau0 * tau0);
-            } else {
-                constexpr double Cd_default = 0.6;
-                const double denom = 2.0 * G_FT_S2 * std::pow(Cd_default * A_v, 2.0);
-                ns.terminal_valve_k_eq0 = 1.0 / std::max(denom, 1e-12);
-            }
-        }
     }
+    resolveDevicePorts();
 
     // Resolve schedule maps to index-based ResolvedSchedule lists
     resolved_valve_schedules_.clear();
@@ -1088,6 +1065,131 @@ void MOCSolver::initGrid() {
         newV_[i].resize(pipes_[i].num_nodes);
     }
     bndry_.resize(num_pipes);
+}
+
+void MOCSolver::resolveDevicePorts() {
+    auto is_inline_device = [](NodeType t) {
+        return t == NodeType::CheckValve || t == NodeType::PRV ||
+               t == NodeType::PSV || t == NodeType::PBV ||
+               t == NodeType::Valve || t == NodeType::Turbine ||
+               t == NodeType::Pump;
+    };
+
+    for (auto& ns : nodes_) {
+        const auto& n = ns.input;
+        if (!is_inline_device(n.type)) continue;
+
+        std::vector<DevicePort> ports;
+        ports.reserve(ns.inflow_pipes.size() + ns.outflow_pipes.size());
+        for (int pi : ns.inflow_pipes)  ports.push_back(DevicePort{pi, true});
+        for (int pi : ns.outflow_pipes) ports.push_back(DevicePort{pi, false});
+
+        const std::size_t total = ports.size();
+        if (total == 0) {
+            // Isolated node (skip cleanly if unused in a partial network)
+            continue;
+        }
+
+        if (total == 2) {
+            if (!n.upstream_pipe.empty()) {
+                int match = -1;
+                for (int k = 0; k < 2; ++k) {
+                    if (pipe_inputs_[ports[k].pipe_idx].id == n.upstream_pipe) {
+                        match = k;
+                        break;
+                    }
+                }
+                if (match < 0) {
+                    throw std::invalid_argument(
+                        "Device '" + n.id + "' upstream_pipe '" + n.upstream_pipe +
+                        "' is not connected to this node."
+                    );
+                }
+                ns.up_port = ports[match];
+                ns.dn_port = ports[1 - match];
+                ns.has_resolved_ports = true;
+            } else if (ns.inflow_pipes.size() == 1 && ns.outflow_pipes.size() == 1) {
+                ns.up_port = DevicePort{ns.inflow_pipes[0], true};
+                ns.dn_port = DevicePort{ns.outflow_pipes[0], false};
+                ns.has_resolved_ports = true;
+            } else {
+                // 2-in/0-out or 0-in/2-out without explicit upstream_pipe:
+                // check whether steady-state flow unambiguously identifies upstream vs downstream.
+                const double q0 = ports[0].is_pipe_end
+                    ? pipe_inputs_[ports[0].pipe_idx].flow_gpm
+                    : -pipe_inputs_[ports[0].pipe_idx].flow_gpm;
+                const double q1 = ports[1].is_pipe_end
+                    ? pipe_inputs_[ports[1].pipe_idx].flow_gpm
+                    : -pipe_inputs_[ports[1].pipe_idx].flow_gpm;
+                if (q0 > 1e-6 && q1 < -1e-6) {
+                    ns.up_port = ports[0];
+                    ns.dn_port = ports[1];
+                    ns.has_resolved_ports = true;
+                } else if (q1 > 1e-6 && q0 < -1e-6) {
+                    ns.up_port = ports[1];
+                    ns.dn_port = ports[0];
+                    ns.has_resolved_ports = true;
+                } else if (n.type == NodeType::Valve) {
+                    // Symmetric throttling valve
+                    ns.up_port = ports[0];
+                    ns.dn_port = ports[1];
+                    ns.has_resolved_ports = true;
+                } else {
+                    throw std::invalid_argument(
+                        "Inline device '" + n.id + "' (" + nodeTypeToStr(n.type) +
+                        ") has 2 connected pipes on the same orientation side (" +
+                        std::to_string(ns.inflow_pipes.size()) + " in, " +
+                        std::to_string(ns.outflow_pipes.size()) + " out) and ambiguous flow; "
+                        "set NodeInput.upstream_pipe to identify the upstream pipe."
+                    );
+                }
+            }
+        } else if (total == 1 && (n.type == NodeType::Valve || n.type == NodeType::Turbine)) {
+            if (!n.upstream_pipe.empty() &&
+                pipe_inputs_[ports[0].pipe_idx].id != n.upstream_pipe) {
+                throw std::invalid_argument(
+                    "Terminal valve '" + n.id + "' upstream_pipe '" + n.upstream_pipe +
+                    "' does not match its connected pipe '" + pipe_inputs_[ports[0].pipe_idx].id + "'."
+                );
+            }
+            ns.up_port = ports[0];
+            ns.dn_port = DevicePort{-1, false};
+            ns.has_resolved_ports = true;
+
+            const auto& ps = pipes_[ns.up_port.pipe_idx];
+            const double H_in0 = ns.up_port.is_pipe_end ? ps.H.back() : ps.H.front();
+            const double v_into = ns.up_port.is_pipe_end ? ps.V.back() : -ps.V.front();
+            const double Q0_cfs = std::abs(v_into) * ps.area;
+            const double H_out = n.elevation + std::max(0.0, n.tailwater_depth);
+            const double tau0 = std::clamp(n.current_setting / 100.0, 1e-6, 1.0);
+            const double diam_ft = std::max(n.diameter, 1e-2) / 12.0;
+            const double A_v = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
+
+            if (n.design_head > 0.0 && n.design_flow > 0.0) {
+                const double q_d = n.design_flow * GPM_TO_CFS;
+                ns.terminal_valve_k_eq0 = n.design_head / std::max(q_d * q_d, 1e-12);
+            } else if (n.k_open > 0.0) {
+                ns.terminal_valve_k_eq0 = n.k_open / (2.0 * G_FT_S2 * A_v * A_v);
+            } else if (Q0_cfs > 1e-9 && (H_in0 - H_out) > 1e-6) {
+                ns.terminal_valve_k_eq0 = ((H_in0 - H_out) / (Q0_cfs * Q0_cfs)) * (tau0 * tau0);
+            } else {
+                constexpr double Cd_default = 0.6;
+                const double denom = 2.0 * G_FT_S2 * std::pow(Cd_default * A_v, 2.0);
+                ns.terminal_valve_k_eq0 = 1.0 / std::max(denom, 1e-12);
+            }
+        } else if (total == 1 && n.type == NodeType::Pump && ns.outflow_pipes.size() == 1) {
+            // Backward-compatible wet-well source pump (0 inflow, 1 outflow pipe)
+            ns.has_resolved_ports = false;
+        } else {
+            throw std::invalid_argument(
+                "Inline device '" + n.id + "' (" + nodeTypeToStr(n.type) +
+                ") has unsupported topology (" + std::to_string(ns.inflow_pipes.size()) +
+                " inflow, " + std::to_string(ns.outflow_pipes.size()) + " outflow pipe(s)); "
+                "inline devices require 2 pipes (or 1 for a terminal Valve). "
+                "Add an explicit Junction manifold node."
+            );
+        }
+    }
 }
 
 namespace {
@@ -1408,6 +1510,25 @@ void MOCSolver::stepMOC() {
         auto set_upstream = [&](int pi, double H_P) {
             newH[pi][0] = H_P;
             newV[pi][0] = (H_P - bndry[pi].C_M) / bndry[pi].B;
+        };
+        auto port_C = [&](const DevicePort& dp) -> double {
+            return dp.is_pipe_end ? bndry[dp.pipe_idx].C_P : bndry[dp.pipe_idx].C_M;
+        };
+        auto port_Bc = [&](const DevicePort& dp) -> double {
+            return bndry[dp.pipe_idx].B / bndry[dp.pipe_idx].area;
+        };
+        auto port_prev_Q_into = [&](const DevicePort& dp) -> double {
+            const auto& ps = pipes_[dp.pipe_idx];
+            const double v = dp.is_pipe_end ? ps.V.back() : -ps.V.front();
+            return v * ps.area;
+        };
+        auto port_new_H = [&](const DevicePort& dp) -> double {
+            const int pi = dp.pipe_idx;
+            return dp.is_pipe_end ? newH[pi][pipes_[pi].num_nodes - 1] : newH[pi][0];
+        };
+        auto set_port = [&](const DevicePort& dp, double H_P) {
+            if (dp.is_pipe_end) set_downstream(dp.pipe_idx, H_P);
+            else                set_upstream  (dp.pipe_idx, H_P);
         };
 
         // Quadratic solve helper: K_eq·Q² + B_eq·Q − C_eq = 0
@@ -1841,16 +1962,21 @@ void MOCSolver::stepMOC() {
         // Reverse-flow tendency closes the device and enforces Q = 0 while
         // allowing a head discontinuity across the valve.
         case NodeType::CheckValve: {
-            // Closure dynamics implementation
-            if (in_pipes.size() == 1 && out_pipes.size() == 1) {
-                const int bIn  = in_pipes[0];
-                const int bOut = out_pipes[0];
-                const double B_eq = (bndry[bIn].B  / bndry[bIn].area)
-                                  + (bndry[bOut].B / bndry[bOut].area);
+            // Orientation-free closure dynamics (F5)
+            if (ns.has_resolved_ports && ns.dn_port.pipe_idx >= 0) {
+                const DevicePort pUp = ns.up_port;
+                const DevicePort pDn = ns.dn_port;
+                const int bIn  = pUp.pipe_idx;
+                const int bOut = pDn.pipe_idx;
+                const double C_up = port_C(pUp);
+                const double C_dn = port_C(pDn);
+                const double B_up = port_Bc(pUp);
+                const double B_dn = port_Bc(pDn);
+                const double B_eq = B_up + B_dn;
 
                 // Compute flow tendency (positive = forward, negative = reverse)
-                double C_eq = n.flipped ? (bndry[bOut].C_M - bndry[bIn].C_P)
-                                       : (bndry[bIn].C_P - bndry[bOut].C_M);
+                double C_eq = n.flipped ? (C_dn - C_up)
+                                        : (C_up - C_dn);
                 double Q_tendency = (B_eq > 1e-12) ? (C_eq / B_eq) : 0.0;
 
                 // Closure dynamics integration (simple first-order, can extend to 2nd order)
@@ -1868,11 +1994,9 @@ void MOCSolver::stepMOC() {
 
                 // Integrate position (exact exponential update)
                 if (closing) {
-                    // Exponential decay toward 0
                     pos = pos * std::exp(-dt_ / closure_time);
                     vel = (pos - ns.valve_position) / dt_;
                 } else {
-                    // Exponential rise toward 1
                     pos = 1.0 - (1.0 - pos) * std::exp(-dt_ / closure_time);
                     vel = (pos - ns.valve_position) / dt_;
                 }
@@ -1883,27 +2007,23 @@ void MOCSolver::stepMOC() {
                 ns.is_closing = closing;
 
                 // Effective loss coefficient (quadratic)
-                // K_eff = (1/pos)^2 - 1. When pos = 1, K = 0. When pos -> 0, K -> 1e12
                 double K = (pos > 1e-3) ? (1.0 / (pos * pos) - 1.0) : 1e12;
                 const double diam_ft = n.diameter / 12.0;
                 const double A_v     = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
                 const double K_eq    = K / (2.0 * g * A_v * A_v);
 
-                // Solve for Q using the quadratic solver
-                // Since pipe flows are solved in the physical direction (A to B),
-                // we use the physical C_eq = bIn.C_P - bOut.C_M
-                double C_eq_phys = bndry[bIn].C_P - bndry[bOut].C_M;
+                double C_eq_phys = C_up - C_dn;
                 double Q = quadratic_Q(K_eq, B_eq, C_eq_phys);
 
                 // Enforce one-way check valve blocking
                 if (n.flipped) {
-                    Q = std::min(0.0, Q); // Only allow flow from B to A (negative flow)
+                    Q = std::min(0.0, Q);
                 } else {
-                    Q = std::max(0.0, Q); // Only allow flow from A to B (positive flow)
+                    Q = std::max(0.0, Q);
                 }
 
-                double H_up = bndry[bIn].C_P  - (bndry[bIn].B  / bndry[bIn].area)  * Q;
-                double H_dn = bndry[bOut].C_M + (bndry[bOut].B / bndry[bOut].area) * Q;
+                double H_up = C_up - B_up * Q;
+                double H_dn = C_dn + B_dn * Q;
 
                 double H_up_candidate = H_up;
                 double H_dn_candidate = H_dn;
@@ -1921,22 +2041,20 @@ void MOCSolver::stepMOC() {
 
                     if (H_dn_clamped < H_vap) {
                         H_dn_clamped = H_vap;
-                        const double Bc  = bndry[bIn].B / bndry[bIn].area;
-                        Q_clamped    = quadratic_Q(K_eq, Bc, bndry[bIn].C_P - H_vap);
+                        Q_clamped    = quadratic_Q(K_eq, B_up, C_up - H_vap);
                         if (n.flipped) Q_clamped = std::min(0.0, Q_clamped);
                         else           Q_clamped = std::max(0.0, Q_clamped);
-                        H_up_clamped = bndry[bIn].C_P - Bc * Q_clamped;
+                        H_up_clamped = C_up - B_up * Q_clamped;
                     }
                     if (H_up_clamped < H_vap) {
                         H_up_clamped = H_vap;
-                        const double Bc  = bndry[bOut].B / bndry[bOut].area;
-                        Q_clamped    = quadratic_Q(K_eq, Bc, H_vap - bndry[bOut].C_M);
+                        Q_clamped    = quadratic_Q(K_eq, B_dn, H_vap - C_dn);
                         if (n.flipped) Q_clamped = std::min(0.0, Q_clamped);
                         else           Q_clamped = std::max(0.0, Q_clamped);
-                        H_dn_clamped = bndry[bOut].C_M + Bc * Q_clamped;
+                        H_dn_clamped = C_dn + B_dn * Q_clamped;
                     }
-                    const double flow_in_vap = (bndry[bIn].C_P - H_vap) / (bndry[bIn].B / bndry[bIn].area);
-                    const double flow_out_vap = (H_vap - bndry[bOut].C_M) / (bndry[bOut].B / bndry[bOut].area);
+                    const double flow_in_vap = (C_up - H_vap) / B_up;
+                    const double flow_out_vap = (H_vap - C_dn) / B_dn;
                     const double imbalance_cfs = std::abs(flow_in_vap - flow_out_vap);
 
                     const double cavity_capacity_ft3 = 0.5 * pipes_[bIn].area * pipes_[bIn].L + 0.5 * pipes_[bOut].area * pipes_[bOut].L;
@@ -1992,31 +2110,26 @@ void MOCSolver::stepMOC() {
 
                 if (cavitation_model_ == CavitationModel::LegacyClamp ||
                     (cavitation_model_ == CavitationModel::DVCM && ns.cavity_regime != CavityRegime::LiquidFull)) {
-                    // Cavitation checks...
                     if (H_dn < H_vap) {
                         H_dn = H_vap;
-                        const double Bc  = bndry[bIn].B / bndry[bIn].area;
-                        Q    = quadratic_Q(K_eq, Bc, bndry[bIn].C_P - H_vap);
+                        Q    = quadratic_Q(K_eq, B_up, C_up - H_vap);
                         if (n.flipped) Q = std::min(0.0, Q);
                         else           Q = std::max(0.0, Q);
-                        H_up = bndry[bIn].C_P - Bc * Q;
+                        H_up = C_up - B_up * Q;
                     }
                     if (H_up < H_vap) {
                         H_up = H_vap;
-                        const double Bc  = bndry[bOut].B / bndry[bOut].area;
-                        Q    = quadratic_Q(K_eq, Bc, H_vap - bndry[bOut].C_M);
+                        Q    = quadratic_Q(K_eq, B_dn, H_vap - C_dn);
                         if (n.flipped) Q = std::min(0.0, Q);
                         else           Q = std::max(0.0, Q);
-                        H_dn = bndry[bOut].C_M + Bc * Q;
+                        H_dn = C_dn + B_dn * Q;
                     }
                 }
 
-                set_downstream(bIn,  H_up);
-                set_upstream  (bOut, H_dn);
+                set_port(pUp, H_up);
+                set_port(pDn, H_dn);
             } else {
-                const double H_f = std::max(H_vap, getInitialHead(ns));
-                for (int pi : in_pipes)  set_downstream(pi, H_f);
-                for (int pi : out_pipes) set_upstream  (pi, H_f);
+                throw std::runtime_error("Unresolved CheckValve topology on node '" + n.id + "'.");
             }
             break;
         }
@@ -2029,7 +2142,18 @@ void MOCSolver::stepMOC() {
         case NodeType::PRV:
         case NodeType::PSV:
         case NodeType::PBV: {
-            if (in_pipes.size() == 1 && out_pipes.size() == 1) {
+            if (ns.has_resolved_ports && ns.dn_port.pipe_idx >= 0) {
+                const DevicePort pUp = ns.up_port;
+                const DevicePort pDn = ns.dn_port;
+                const int bIn  = pUp.pipe_idx;
+                const int bOut = pDn.pipe_idx;
+                const double C_up = port_C(pUp);
+                const double C_dn = port_C(pDn);
+                const double Bi   = port_Bc(pUp);
+                const double Bo   = port_Bc(pDn);
+                const double B_eq = Bi + Bo;
+                const double C_eq = C_up - C_dn;
+
                 if (n.current_setting < 99.9) {
                     const double setting = std::max(1e-6, n.current_setting);
                     const double K = std::pow(100.0 / setting, 2.0) - 1.0;
@@ -2037,15 +2161,10 @@ void MOCSolver::stepMOC() {
                     const double A_v     = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
                     const double K_eq    = K / (2.0 * g * A_v * A_v);
 
-                    const int bIn  = in_pipes[0];
-                    const int bOut = out_pipes[0];
-                    const double B_eq = (bndry[bIn].B  / bndry[bIn].area)
-                                      + (bndry[bOut].B / bndry[bOut].area);
-                    const double C_eq = bndry[bIn].C_P - bndry[bOut].C_M;
                     double Q = quadratic_Q(K_eq, B_eq, C_eq);
 
-                    double H_up = bndry[bIn].C_P  - (bndry[bIn].B  / bndry[bIn].area)  * Q;
-                    double H_dn = bndry[bOut].C_M + (bndry[bOut].B / bndry[bOut].area) * Q;
+                    double H_up = C_up - Bi * Q;
+                    double H_dn = C_dn + Bo * Q;
 
                     double H_up_candidate = H_up;
                     double H_dn_candidate = H_dn;
@@ -2063,18 +2182,16 @@ void MOCSolver::stepMOC() {
 
                         if (H_dn_clamped < H_vap) {
                             H_dn_clamped = H_vap;
-                            const double Bc  = bndry[bIn].B / bndry[bIn].area;
-                            Q_clamped    = quadratic_Q(K_eq, Bc, bndry[bIn].C_P - H_vap);
-                            H_up_clamped = bndry[bIn].C_P - Bc * Q_clamped;
+                            Q_clamped    = quadratic_Q(K_eq, Bi, C_up - H_vap);
+                            H_up_clamped = C_up - Bi * Q_clamped;
                         }
                         if (H_up_clamped < H_vap) {
                             H_up_clamped = H_vap;
-                            const double Bc  = bndry[bOut].B / bndry[bOut].area;
-                            Q_clamped    = quadratic_Q(K_eq, Bc, H_vap - bndry[bOut].C_M);
-                            H_dn_clamped = bndry[bOut].C_M + Bc * Q_clamped;
+                            Q_clamped    = quadratic_Q(K_eq, Bo, H_vap - C_dn);
+                            H_dn_clamped = C_dn + Bo * Q_clamped;
                         }
-                        const double flow_in_vap = (bndry[bIn].C_P - H_vap) / (bndry[bIn].B / bndry[bIn].area);
-                        const double flow_out_vap = (H_vap - bndry[bOut].C_M) / (bndry[bOut].B / bndry[bOut].area);
+                        const double flow_in_vap = (C_up - H_vap) / Bi;
+                        const double flow_out_vap = (H_vap - C_dn) / Bo;
                         const double imbalance_cfs = std::abs(flow_in_vap - flow_out_vap);
 
                         const double cavity_capacity_ft3 = 0.5 * pipes_[bIn].area * pipes_[bIn].L + 0.5 * pipes_[bOut].area * pipes_[bOut].L;
@@ -2130,35 +2247,24 @@ void MOCSolver::stepMOC() {
 
                     if (cavitation_model_ == CavitationModel::LegacyClamp ||
                         (cavitation_model_ == CavitationModel::DVCM && ns.cavity_regime != CavityRegime::LiquidFull)) {
-                        // Cavitation: downstream
                         if (H_dn < H_vap) {
                             H_dn = H_vap;
-                            const double Bc  = bndry[bIn].B / bndry[bIn].area;
-                            Q    = quadratic_Q(K_eq, Bc, bndry[bIn].C_P - H_vap);
-                            H_up = bndry[bIn].C_P - Bc * Q;
+                            Q    = quadratic_Q(K_eq, Bi, C_up - H_vap);
+                            H_up = C_up - Bi * Q;
                         }
-                        // Cavitation: upstream
                         if (H_up < H_vap) {
                             H_up = H_vap;
-                            const double Bc  = bndry[bOut].B / bndry[bOut].area;
-                            Q    = quadratic_Q(K_eq, Bc, H_vap - bndry[bOut].C_M);
-                            H_dn = bndry[bOut].C_M + Bc * Q;
+                            Q    = quadratic_Q(K_eq, Bo, H_vap - C_dn);
+                            H_dn = C_dn + Bo * Q;
                         }
                     }
 
-                    set_downstream(bIn,  H_up);
-                    set_upstream  (bOut, H_dn);
+                    set_port(pUp, H_up);
+                    set_port(pDn, H_dn);
                 } else {
-                    const int bIn  = in_pipes[0];
-                    const int bOut = out_pipes[0];
-                    const double Bi  = bndry[bIn].B  / bndry[bIn].area;
-                    const double Bo  = bndry[bOut].B / bndry[bOut].area;
-                    const double B_eq = Bi + Bo;
-                    const double C_eq = bndry[bIn].C_P - bndry[bOut].C_M;
-
                     double Q_open = (B_eq > 1e-12) ? (C_eq / B_eq) : 0.0;
-                    double H_up_open = bndry[bIn].C_P - Bi * Q_open;
-                    double H_dn_open = bndry[bOut].C_M + Bo * Q_open;
+                    double H_up_open = C_up - Bi * Q_open;
+                    double H_dn_open = C_dn + Bo * Q_open;
 
                     double Q    = Q_open;
                     double H_up = H_up_open;
@@ -2168,26 +2274,22 @@ void MOCSolver::stepMOC() {
 
                     if (n.type == NodeType::PRV) {
                         if (H_dn_open > H_set + reg_tol) {
-                            const double Q_reg = (H_set - bndry[bOut].C_M) / std::max(Bo, 1e-12);
+                            const double Q_reg = (H_set - C_dn) / std::max(Bo, 1e-12);
                             if (Q_reg < 0.0) {
-                                // Closed
                                 Q    = 0.0;
-                                H_up = bndry[bIn].C_P;
-                                H_dn = bndry[bOut].C_M;
+                                H_up = C_up;
+                                H_dn = C_dn;
                             } else {
-                                // Regulating
                                 Q    = Q_reg;
                                 H_dn = H_set;
-                                H_up = bndry[bIn].C_P - Bi * Q;
+                                H_up = C_up - Bi * Q;
                             }
                         } else {
                             if (Q_open < 0.0) {
-                                // Closed
                                 Q    = 0.0;
-                                H_up = bndry[bIn].C_P;
-                                H_dn = bndry[bOut].C_M;
+                                H_up = C_up;
+                                H_dn = C_dn;
                             } else {
-                                // Open
                                 Q    = Q_open;
                                 H_up = H_up_open;
                                 H_dn = H_dn_open;
@@ -2195,26 +2297,22 @@ void MOCSolver::stepMOC() {
                         }
                     } else if (n.type == NodeType::PSV) {
                         if (H_up_open < H_set - reg_tol) {
-                            const double Q_reg = (bndry[bIn].C_P - H_set) / std::max(Bi, 1e-12);
+                            const double Q_reg = (C_up - H_set) / std::max(Bi, 1e-12);
                             if (Q_reg < 0.0) {
-                                // Closed
                                 Q    = 0.0;
-                                H_up = bndry[bIn].C_P;
-                                H_dn = bndry[bOut].C_M;
+                                H_up = C_up;
+                                H_dn = C_dn;
                             } else {
-                                // Regulating
                                 Q    = Q_reg;
                                 H_up = H_set;
-                                H_dn = bndry[bOut].C_M + Bo * Q;
+                                H_dn = C_dn + Bo * Q;
                             }
                         } else {
                             if (Q_open < 0.0) {
-                                // Closed
                                 Q    = 0.0;
-                                H_up = bndry[bIn].C_P;
-                                H_dn = bndry[bOut].C_M;
+                                H_up = C_up;
+                                H_dn = C_dn;
                             } else {
-                                // Open
                                 Q    = Q_open;
                                 H_up = H_up_open;
                                 H_dn = H_dn_open;
@@ -2224,56 +2322,31 @@ void MOCSolver::stepMOC() {
                         const double delta = H_set;
                         Q = (C_eq - delta) / std::max(B_eq, 1e-12);
                         if (Q < 0.0) {
-                            // Closed
                             Q    = 0.0;
-                            H_up = bndry[bIn].C_P;
-                            H_dn = bndry[bOut].C_M;
+                            H_up = C_up;
+                            H_dn = C_dn;
                         } else {
-                            H_up = bndry[bIn].C_P - Bi * Q;
+                            H_up = C_up - Bi * Q;
                             H_dn = H_up - delta;
                         }
                     }
 
                     if (H_dn < H_vap) {
                         H_dn = H_vap;
-                        Q    = (bndry[bIn].C_P - H_dn) / std::max(Bi, 1e-12);
-                        H_up = bndry[bIn].C_P - Bi * Q;
+                        Q    = (C_up - H_dn) / std::max(Bi, 1e-12);
+                        H_up = C_up - Bi * Q;
                     }
                     if (H_up < H_vap) {
                         H_up = H_vap;
-                        Q    = (bndry[bIn].C_P - H_up) / std::max(Bi, 1e-12);
-                        H_dn = bndry[bOut].C_M + Bo * Q;
+                        Q    = (C_up - H_up) / std::max(Bi, 1e-12);
+                        H_dn = C_dn + Bo * Q;
                     }
 
-                    set_downstream(bIn,  H_up);
-                    set_upstream  (bOut, H_dn);
+                    set_port(pUp, H_up);
+                    set_port(pDn, H_dn);
                 }
             } else {
-                if (n.current_setting < 99.9) {
-                    const double setting = std::max(1e-6, n.current_setting);
-                    const double K = std::pow(100.0 / setting, 2.0) - 1.0;
-                    const double diam_ft = n.diameter / 12.0;
-                    const double A_v     = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
-                    const double K_eq    = K / (2.0 * g * A_v * A_v);
-                    
-                    const double H_f = getInitialHead(ns);
-                    for (int pi : in_pipes) {
-                        const double Bc   = bndry[pi].B / bndry[pi].area;
-                        double Q = quadratic_Q(K_eq, Bc, bndry[pi].C_P - H_f);
-                        double H_up = std::max(H_vap, bndry[pi].C_P - Bc * Q);
-                        set_downstream(pi, H_up);
-                    }
-                    for (int pi : out_pipes) {
-                        const double Bc   = bndry[pi].B / bndry[pi].area;
-                        double Q = quadratic_Q(K_eq, Bc, H_f - bndry[pi].C_M);
-                        double H_dn = std::max(H_vap, bndry[pi].C_M + Bc * Q);
-                        set_upstream(pi, H_dn);
-                    }
-                } else {
-                    const double H_f = std::max(H_vap, getInitialHead(ns));
-                    for (int pi : in_pipes)  set_downstream(pi, H_f);
-                    for (int pi : out_pipes) set_upstream  (pi, H_f);
-                }
+                throw std::runtime_error("Unresolved PRV/PSV/PBV topology on node '" + n.id + "'.");
             }
             break;
         }
@@ -2309,16 +2382,21 @@ void MOCSolver::stepMOC() {
             const double A_v     = M_PI_ * (diam_ft / 2.0) * (diam_ft / 2.0);
             const double K_eq    = K / (2.0 * g * A_v * A_v);
 
-            if (in_pipes.size() == 1 && out_pipes.size() == 1) {
-                const int bIn  = in_pipes[0];
-                const int bOut = out_pipes[0];
-                const double B_eq = (bndry[bIn].B  / bndry[bIn].area)
-                                  + (bndry[bOut].B / bndry[bOut].area);
-                const double C_eq = bndry[bIn].C_P - bndry[bOut].C_M;
+            if (ns.has_resolved_ports && ns.dn_port.pipe_idx >= 0) {
+                const DevicePort pUp = ns.up_port;
+                const DevicePort pDn = ns.dn_port;
+                const int bIn  = pUp.pipe_idx;
+                const int bOut = pDn.pipe_idx;
+                const double C_up = port_C(pUp);
+                const double C_dn = port_C(pDn);
+                const double B_up = port_Bc(pUp);
+                const double B_dn = port_Bc(pDn);
+                const double B_eq = B_up + B_dn;
+                const double C_eq = C_up - C_dn;
                 double Q = quadratic_Q(K_eq, B_eq, C_eq);
 
-                double H_up = bndry[bIn].C_P  - (bndry[bIn].B  / bndry[bIn].area)  * Q;
-                double H_dn = bndry[bOut].C_M + (bndry[bOut].B / bndry[bOut].area) * Q;
+                double H_up = C_up - B_up * Q;
+                double H_dn = C_dn + B_dn * Q;
 
                 double H_up_candidate = H_up;
                 double H_dn_candidate = H_dn;
@@ -2336,18 +2414,16 @@ void MOCSolver::stepMOC() {
 
                     if (H_dn_clamped < H_vap) {
                         H_dn_clamped = H_vap;
-                        const double Bc  = bndry[bIn].B / bndry[bIn].area;
-                        Q_clamped    = quadratic_Q(K_eq, Bc, bndry[bIn].C_P - H_vap);
-                        H_up_clamped = bndry[bIn].C_P - Bc * Q_clamped;
+                        Q_clamped    = quadratic_Q(K_eq, B_up, C_up - H_vap);
+                        H_up_clamped = C_up - B_up * Q_clamped;
                     }
                     if (H_up_clamped < H_vap) {
                         H_up_clamped = H_vap;
-                        const double Bc  = bndry[bOut].B / bndry[bOut].area;
-                        Q_clamped    = quadratic_Q(K_eq, Bc, H_vap - bndry[bOut].C_M);
-                        H_dn_clamped = bndry[bOut].C_M + Bc * Q_clamped;
+                        Q_clamped    = quadratic_Q(K_eq, B_dn, H_vap - C_dn);
+                        H_dn_clamped = C_dn + B_dn * Q_clamped;
                     }
-                    const double flow_in_vap = (bndry[bIn].C_P - H_vap) / (bndry[bIn].B / bndry[bIn].area);
-                    const double flow_out_vap = (H_vap - bndry[bOut].C_M) / (bndry[bOut].B / bndry[bOut].area);
+                    const double flow_in_vap = (C_up - H_vap) / B_up;
+                    const double flow_out_vap = (H_vap - C_dn) / B_dn;
                     const double imbalance_cfs = std::abs(flow_in_vap - flow_out_vap);
 
                     const double cavity_capacity_ft3 = 0.5 * pipes_[bIn].area * pipes_[bIn].L + 0.5 * pipes_[bOut].area * pipes_[bOut].L;
@@ -2403,74 +2479,55 @@ void MOCSolver::stepMOC() {
 
                 if (cavitation_model_ == CavitationModel::LegacyClamp ||
                     (cavitation_model_ == CavitationModel::DVCM && ns.cavity_regime != CavityRegime::LiquidFull)) {
-                    // Cavitation: downstream
                     if (H_dn < H_vap) {
                         H_dn = H_vap;
-                        const double Bc  = bndry[bIn].B / bndry[bIn].area;
-                        Q    = quadratic_Q(K_eq, Bc, bndry[bIn].C_P - H_vap);
-                        H_up = bndry[bIn].C_P - Bc * Q;
+                        Q    = quadratic_Q(K_eq, B_up, C_up - H_vap);
+                        H_up = C_up - B_up * Q;
                     }
-                    // Cavitation: upstream
                     if (H_up < H_vap) {
                         H_up = H_vap;
-                        const double Bc  = bndry[bOut].B / bndry[bOut].area;
-                        Q    = quadratic_Q(K_eq, Bc, H_vap - bndry[bOut].C_M);
-                        H_dn = bndry[bOut].C_M + Bc * Q;
+                        Q    = quadratic_Q(K_eq, B_dn, H_vap - C_dn);
+                        H_dn = C_dn + B_dn * Q;
                     }
                 }
 
-                set_downstream(bIn,  H_up);
-                set_upstream  (bOut, H_dn);
-            } else if (in_pipes.size() == 1 && out_pipes.empty()) {
-                // Terminal valve discharging to atmosphere / tailwater (F8/F5):
-                //   H_up = C_P - Bc * Q
+                set_port(pUp, H_up);
+                set_port(pDn, H_dn);
+            } else if (ns.has_resolved_ports && ns.up_port.pipe_idx >= 0) {
+                // Orientation-free terminal valve discharging to atmosphere / tailwater (F8/F5):
+                //   H_up = C_up - Bc * Q
                 //   H_up - H_out = (K_eq0 / tau^2) * Q * |Q|
-                const int bIn = in_pipes[0];
-                const double Bc = bndry[bIn].B / bndry[bIn].area;
+                const DevicePort pUp = ns.up_port;
+                const double C_up = port_C(pUp);
+                const double Bc = port_Bc(pUp);
                 const double H_out = n.elevation + std::max(0.0, n.tailwater_depth);
                 const double tau = std::clamp(n.current_setting / 100.0, 0.0, 1.0);
 
                 double Q = 0.0;
-                double H_up = bndry[bIn].C_P;
-                if (tau > 1e-6 && bndry[bIn].C_P > H_out) {
+                double H_up = C_up;
+                if (tau > 1e-6 && C_up > H_out) {
                     const double K_eq_term = ns.terminal_valve_k_eq0 / (tau * tau);
-                    Q = quadratic_Q(K_eq_term, Bc, bndry[bIn].C_P - H_out);
+                    Q = quadratic_Q(K_eq_term, Bc, C_up - H_out);
                     if (Q < 0.0) Q = 0.0;
-                    H_up = bndry[bIn].C_P - Bc * Q;
+                    H_up = C_up - Bc * Q;
                 }
                 if (H_up < H_vap) {
                     H_up = H_vap;
                 }
-                set_downstream(bIn, H_up);
+                set_port(pUp, H_up);
             } else {
-                // Multi-pipe valve node: fall back to fixed-head approximation
-                const double H_f = getInitialHead(ns);
-                for (int pi : in_pipes) {
-                    const double Bc   = bndry[pi].B / bndry[pi].area;
-                    double Q = quadratic_Q(K_eq, Bc, bndry[pi].C_P - H_f);
-                    double H_up = std::max(H_vap, bndry[pi].C_P - Bc * Q);
-                    set_downstream(pi, H_up);
-                }
-                for (int pi : out_pipes) {
-                    const double Bc   = bndry[pi].B / bndry[pi].area;
-                    double Q = quadratic_Q(K_eq, Bc, H_f - bndry[pi].C_M);
-                    double H_dn = std::max(H_vap, bndry[pi].C_M + Bc * Q);
-                    set_upstream(pi, H_dn);
-                }
+                throw std::runtime_error("Unresolved Valve/Turbine topology on node '" + n.id + "'.");
             }
 
             if (n.type == NodeType::Turbine) {
                 const double G = n.current_setting / 100.0;
                 double H_up = n.elevation;
                 double H_dn = n.elevation;
-                if (!in_pipes.empty()) {
-                    const int bIn = in_pipes[0];
-                    const int last = pipes_[bIn].num_nodes - 1;
-                    H_up = newH[bIn][last];
+                if (ns.has_resolved_ports && ns.up_port.pipe_idx >= 0) {
+                    H_up = port_new_H(ns.up_port);
                 }
-                if (!out_pipes.empty()) {
-                    const int bOut = out_pipes[0];
-                    H_dn = newH[bOut][0];
+                if (ns.has_resolved_ports && ns.dn_port.pipe_idx >= 0) {
+                    H_dn = port_new_H(ns.dn_port);
                 }
 
                 const double dH = std::max(0.0, H_up - H_dn);
@@ -2518,19 +2575,23 @@ void MOCSolver::stepMOC() {
             double H_up = 0.0;
             double H_dn = 0.0;
 
-            if (in_pipes.size() == 1 && out_pipes.size() == 1) {
-                const int bIn  = in_pipes[0];
-                const int bOut = out_pipes[0];
-                const double B_in_eq = bndry[bIn].B / bndry[bIn].area;
-                const double B_out_eq = bndry[bOut].B / bndry[bOut].area;
+            if (ns.has_resolved_ports && ns.dn_port.pipe_idx >= 0) {
+                const DevicePort pUp = ns.up_port;
+                const DevicePort pDn = ns.dn_port;
+                const int bIn  = pUp.pipe_idx;
+                const int bOut = pDn.pipe_idx;
+                const double C_up = port_C(pUp);
+                const double C_dn = port_C(pDn);
+                const double B_in_eq = port_Bc(pUp);
+                const double B_out_eq = port_Bc(pDn);
                 const double B_eq = B_in_eq + B_out_eq;
-                const double C_eq = bndry[bIn].C_P - bndry[bOut].C_M;
+                const double C_eq = C_up - C_dn;
 
                 bool use_inertia = (!n.has_power && n.inertia_wr2 > 0.0);
 
                 // 1D Newton-Raphson solver helper for flow Q
                 auto solve_Q_1D = [&](double alpha, double C_0, double B_0) -> double {
-                    double Q_sol = newV[bIn][pipes_[bIn].num_nodes - 1] * pipes_[bIn].area;
+                    double Q_sol = port_prev_Q_into(pUp);
                     for (int iter = 0; iter < 40; ++iter) {
                         double v = Q_sol / Q_D_cfs;
                         double theta = std::atan2(v, alpha);
@@ -2566,9 +2627,8 @@ void MOCSolver::stepMOC() {
                 };
 
                 if (use_inertia) {
-                    // 2D Newton-Raphson to solve for Q and speed alpha simultaneously
                     double alpha_t = spd / 100.0;
-                    double Q_t = newV[bIn][pipes_[bIn].num_nodes - 1] * pipes_[bIn].area;
+                    double Q_t = port_prev_Q_into(pUp);
 
                     double rpm = std::max(1.0, n.speed_rpm);
                     double omega_D = 2.0 * M_PI_ * rpm / 60.0;
@@ -2646,8 +2706,8 @@ void MOCSolver::stepMOC() {
                     Q = solve_Q_1D(alpha, C_eq / H_D, B_eq * Q_D_cfs / H_D);
                 }
 
-                H_up = bndry[bIn].C_P  - B_in_eq  * Q;
-                H_dn = bndry[bOut].C_M + B_out_eq * Q;
+                H_up = C_up - B_in_eq  * Q;
+                H_dn = C_dn + B_out_eq * Q;
 
                 double H_up_candidate = H_up;
                 double H_dn_candidate = H_dn;
@@ -2659,8 +2719,8 @@ void MOCSolver::stepMOC() {
                     const bool enter_cavity = (H_up_candidate <= (H_vap - H_CAVITY_ENTER_TOL)) || (H_dn_candidate <= (H_vap - H_CAVITY_ENTER_TOL));
                     const bool leave_cavity = (H_up_candidate >= (H_vap + H_CAVITY_LEAVE_TOL)) && (H_dn_candidate >= (H_vap + H_CAVITY_LEAVE_TOL));
 
-                    const double flow_in_vap = (bndry[bIn].C_P - H_vap) / (bndry[bIn].B / bndry[bIn].area);
-                    const double flow_out_vap = (H_vap - bndry[bOut].C_M) / (bndry[bOut].B / bndry[bOut].area);
+                    const double flow_in_vap = (C_up - H_vap) / B_in_eq;
+                    const double flow_out_vap = (H_vap - C_dn) / B_out_eq;
                     const double imbalance_cfs = std::abs(flow_in_vap - flow_out_vap);
 
                     const double cavity_capacity_ft3 = 0.5 * pipes_[bIn].area * pipes_[bIn].L + 0.5 * pipes_[bOut].area * pipes_[bOut].L;
@@ -2717,22 +2777,20 @@ void MOCSolver::stepMOC() {
                 if (cavitation_model_ == CavitationModel::LegacyClamp ||
                     (cavitation_model_ == CavitationModel::DVCM && ns.cavity_regime != CavityRegime::LiquidFull)) {
                     double alpha = ns.input.current_speed / 100.0;
-                    // Cavitation downstream
                     if (H_dn < H_vap) {
                         H_dn = H_vap;
-                        Q = solve_Q_1D(alpha, (bndry[bIn].C_P - H_vap) / H_D, B_in_eq * Q_D_cfs / H_D);
-                        H_up = bndry[bIn].C_P - B_in_eq * Q;
+                        Q = solve_Q_1D(alpha, (C_up - H_vap) / H_D, B_in_eq * Q_D_cfs / H_D);
+                        H_up = C_up - B_in_eq * Q;
                     }
-                    // Cavitation upstream
                     if (H_up < H_vap) {
                         H_up = H_vap;
-                        Q = solve_Q_1D(alpha, (H_vap - bndry[bOut].C_M) / H_D, B_out_eq * Q_D_cfs / H_D);
-                        H_dn = bndry[bOut].C_M + B_out_eq * Q;
+                        Q = solve_Q_1D(alpha, (H_vap - C_dn) / H_D, B_out_eq * Q_D_cfs / H_D);
+                        H_dn = C_dn + B_out_eq * Q;
                     }
                 }
 
-                set_downstream(bIn,  H_up);
-                set_upstream  (bOut, H_dn);
+                set_port(pUp, H_up);
+                set_port(pDn, H_dn);
             } else {
                 // Multi-pipe pump:
                 double alpha = spd / 100.0;
@@ -2945,7 +3003,7 @@ void MOCSolver::stepMOC() {
             n.type == NodeType::InflowNode ||
             n.type == NodeType::OutflowNode ||
             ((n.type == NodeType::Valve || n.type == NodeType::Turbine || n.type == NodeType::CheckValve || n.type == NodeType::Pump) &&
-             ns.inflow_pipes.size() == 1 && ns.outflow_pipes.size() == 1);
+             ns.has_resolved_ports && ns.dn_port.pipe_idx >= 0);
         if (cavitation_model_ == CavitationModel::DVCM && is_dvcm_supported) {
             if (!ns.cavity_active) {
                 ns.cavity_volume_ft3 = std::max(ns.cavity_volume_ft3, 0.0);
@@ -2955,27 +3013,7 @@ void MOCSolver::stepMOC() {
             continue;
         }
 
-        double H = getInitialHead(ns);
-        const auto& in_p = ns.inflow_pipes;
-        const auto& out_p = ns.outflow_pipes;
-
-        if (n.type == NodeType::PRV || n.type == NodeType::PBV) {
-            if (!out_p.empty()) {
-                H = pipes_[out_p[0]].H.front();
-            } else if (!in_p.empty()) {
-                H = pipes_[in_p[0]].H.back();
-            }
-        } else if (n.type == NodeType::PSV) {
-            if (!in_p.empty()) {
-                H = pipes_[in_p[0]].H.back();
-            } else if (!out_p.empty()) {
-                H = pipes_[out_p[0]].H.front();
-            }
-        } else if (!in_p.empty()) {
-            H = pipes_[in_p[0]].H.back();
-        } else if (!out_p.empty()) {
-            H = pipes_[out_p[0]].H.front();
-        }
+        const double H = get_node_head_by_idx(ni);
 
         const double P_psi = (H - n.elevation) / psi_to_ft_;
         const bool is_cavity_active = (P_psi <= P_vapor);
@@ -3019,20 +3057,7 @@ void MOCSolver::stepMOC() {
     for (int ni = 0; ni < num_nodes; ++ni) {
         auto& ns = nodes_[ni];
         const auto& n = ns.input;
-        double H = getInitialHead(ns);
-        const auto& in_p = ns.inflow_pipes;
-        const auto& out_p = ns.outflow_pipes;
-        if (n.type == NodeType::PRV || n.type == NodeType::PBV) {
-            if (!out_p.empty()) H = pipes_[out_p[0]].H.front();
-            else if (!in_p.empty()) H = pipes_[in_p[0]].H.back();
-        } else if (n.type == NodeType::PSV) {
-            if (!in_p.empty()) H = pipes_[in_p[0]].H.back();
-            else if (!out_p.empty()) H = pipes_[out_p[0]].H.front();
-        } else if (!in_p.empty()) {
-            H = pipes_[in_p[0]].H.back();
-        } else if (!out_p.empty()) {
-            H = pipes_[out_p[0]].H.front();
-        }
+        const double H = get_node_head_by_idx(ni);
         const double P_psi = (H - n.elevation) / psi_to_ft_;
         if (!ns.envelope_initialized) {
             ns.envelope_initialized = true;
@@ -3729,27 +3754,8 @@ void MOCSolver::recordStep(SimResults& results) const {
         const auto& ns = nodes_[ni];
         const auto& n  = ns.input;
 
-        // Head telemetry: default to downstream inflow end, else outflow upstream end.
-        // Pressure-control valves report the regulated face (PRV/PSV/PBV).
-        double H = getInitialHead(ns);
-        const auto& in_p  = ns.inflow_pipes;
-        const auto& out_p = ns.outflow_pipes;
-
-        if (n.type == NodeType::PRV || n.type == NodeType::PBV) {
-            if (!out_p.empty())
-                H = pipes_[out_p[0]].H.front();
-            else if (!in_p.empty())
-                H = pipes_[in_p[0]].H.back();
-        } else if (n.type == NodeType::PSV) {
-            if (!in_p.empty())
-                H = pipes_[in_p[0]].H.back();
-            else if (!out_p.empty())
-                H = pipes_[out_p[0]].H.front();
-        } else if (!in_p.empty()) {
-            H = pipes_[in_p[0]].H.back();
-        } else if (!out_p.empty()) {
-            H = pipes_[out_p[0]].H.front();
-        }
+        // Head telemetry: use orientation-free device ports when resolved (F5).
+        const double H = get_node_head_by_idx(ni);
 
         const double P_psi   = (H - n.elevation) / psi_to_ft_;
         const double P_vapor = p_vapor_ / psi_to_ft_;
@@ -4241,16 +4247,34 @@ StepSnapshot MOCSolver::capture_step_snapshot() const {
         double upH = getInitialHead(ns);
         double downH = getInitialHead(ns);
         double h = upH;
-        if (!in_pipes.empty()) {
-            int pi = in_pipes[0];
-            upH = pipes_[pi].H.back();
-            h = upH;
-        }
-        if (!out_pipes.empty()) {
-            int pi = out_pipes[0];
-            downH = pipes_[pi].H.front();
-            if (in_pipes.empty()) {
-                h = downH;
+        double node_flow_gpm = 0.0;
+        if (ns.has_resolved_ports && ns.up_port.pipe_idx >= 0) {
+            upH = portHeadFt(ns.up_port);
+            downH = (ns.dn_port.pipe_idx >= 0) ? portHeadFt(ns.dn_port) : upH;
+            h = ((n.type == NodeType::PRV || n.type == NodeType::PBV) && ns.dn_port.pipe_idx >= 0)
+                ? downH : upH;
+            const auto& ps_up = pipes_[ns.up_port.pipe_idx];
+            const double v_in = ns.up_port.is_pipe_end ? ps_up.V.back() : -ps_up.V.front();
+            node_flow_gpm = v_in * ps_up.area / GPM_TO_CFS;
+        } else {
+            if (!in_pipes.empty()) {
+                int pi = in_pipes[0];
+                upH = pipes_[pi].H.back();
+                h = upH;
+            }
+            if (!out_pipes.empty()) {
+                int pi = out_pipes[0];
+                downH = pipes_[pi].H.front();
+                if (in_pipes.empty()) {
+                    h = downH;
+                }
+            }
+            if (!out_pipes.empty()) {
+                int pi = out_pipes[0];
+                node_flow_gpm = pipes_[pi].V.front() * pipes_[pi].area / GPM_TO_CFS;
+            } else if (!in_pipes.empty()) {
+                int pi = in_pipes[0];
+                node_flow_gpm = pipes_[pi].V.back() * pipes_[pi].area / GPM_TO_CFS;
             }
         }
 
@@ -4260,14 +4284,6 @@ StepSnapshot MOCSolver::capture_step_snapshot() const {
         node.downstream_pressure_psi = (downH - n.elevation) / psi_to_ft_;
         node.pressure_psi = (h - n.elevation) / psi_to_ft_;
 
-        double node_flow_gpm = 0.0;
-        if (!out_pipes.empty()) {
-            int pi = out_pipes[0];
-            node_flow_gpm = pipes_[pi].V.front() * pipes_[pi].area / GPM_TO_CFS;
-        } else if (!in_pipes.empty()) {
-            int pi = in_pipes[0];
-            node_flow_gpm = pipes_[pi].V.back() * pipes_[pi].area / GPM_TO_CFS;
-        }
         if (n.type == NodeType::CheckValve && n.flipped) {
             node_flow_gpm = -node_flow_gpm;
         }

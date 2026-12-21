@@ -442,9 +442,10 @@ PYBIND11_MODULE(_rthym_moc, m) {
         .def_readwrite("polytropic_n",     &NodeInput::polytropic_n)
         .def_readwrite("loss_coeff_in",    &NodeInput::loss_coeff_in)
         .def_readwrite("loss_coeff_out",   &NodeInput::loss_coeff_out)
-        // CheckValve closure dynamics
+        // CheckValve closure dynamics & orientation-free device topology (F5)
         .def_readwrite("closure_time",     &NodeInput::closure_time)
-        .def_readwrite("flipped",          &NodeInput::flipped);
+        .def_readwrite("flipped",          &NodeInput::flipped)
+        .def_readwrite("upstream_pipe",    &NodeInput::upstream_pipe);
 
     py::enum_<FrictionFormula>(m, "FrictionFormula")
         .value("HazenWilliams", FrictionFormula::HazenWilliams)
