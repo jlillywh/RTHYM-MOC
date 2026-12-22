@@ -2213,8 +2213,15 @@ void MOCSolver::stepMOC() {
 
             const double admit_d_ft = std::max(0.0, n.diameter) / 12.0;
             const double release_d_ft = std::max(0.0, n.air_release_diameter) / 12.0;
+            const double anti_slam_d_ft = std::max(0.0, n.air_anti_slam_diameter) / 12.0;
             const double A_admit = M_PI_ * 0.25 * admit_d_ft * admit_d_ft;
             const double A_release = M_PI_ * 0.25 * release_d_ft * release_d_ft;
+            const double A_anti_slam = M_PI_ * 0.25 * anti_slam_d_ft * anti_slam_d_ft;
+            const bool has_anti_slam = (A_anti_slam > A_release + 1e-15);
+            const double dp_switch_psf =
+                std::max(1e-6, (n.air_float_switch_psi > 0.0 ? n.air_float_switch_psi : 1.0)) * 144.0;
+            const double n_poly = std::max(1.0, n.air_polytropic_n);
+            const bool use_polytropic = (n_poly > 1.0 + 1e-12);
             const double C_in = std::max(n.loss_coeff_in, 1e-9);
             const double C_out = std::max(n.loss_coeff_out, 1e-9);
 
@@ -2236,6 +2243,15 @@ void MOCSolver::stepMOC() {
             const double Aq = sum_AB * dt_;
             const double H_zero = H_junc - (V0 / Aq);
 
+            auto pocketPressure = [&](double M_val, double V_val) -> double {
+                if (!use_polytropic) {
+                    return (M_val * R_AIR * T_ATM_R) / V_val;
+                }
+                const double rho = std::max(1e-12, M_val / V_val);
+                const double rho_ratio = rho / std::max(1e-12, rho_atm);
+                return p_atm_abs * std::pow(rho_ratio, n_poly);
+            };
+
             auto evalPocketAtHead = [&](double H, double& V_out, double& M_out, double& p_out) -> double {
                 V_out = std::max(1e-12, V0 + Aq * (H - H_junc));
                 const double H_abs_cand = std::max(1e-6, (H - n.elevation) + H_ATM_FT);
@@ -2247,16 +2263,23 @@ void MOCSolver::stepMOC() {
                     const double m_dot_in = computeCompressibleAirFlow(C_in, A_admit, p_atm_abs, pr, T_ATM_R);
                     // Passive atmospheric admission cannot pressurise the pocket above p_atm_abs.
                     M_out = std::min(M0 + m_dot_in * dt_, std::max(M0, M_atm_eq));
-                    p_out = (M_out * R_AIR * T_ATM_R) / V_out;
+                    p_out = pocketPressure(M_out, V_out);
                 } else if (H > H_ref + 1e-12) {
                     const double pr = std::min(1.0, std::max(0.0, p_atm_abs / p_cand));
-                    const double m_dot_out = computeCompressibleAirFlow(C_out, A_release, p_cand, pr, T_ATM_R);
+                    const double dp_psf = std::max(0.0, p_cand - p_atm_abs);
+                    // Dual-stage anti-slam float: rapid bulk exhaust below dp_switch_psf,
+                    // throttling to small air_release_diameter once float lifts.
+                    const double A_eff_out = (has_anti_slam && dp_psf < dp_switch_psf) ? A_anti_slam : A_release;
+                    const double T_cand = use_polytropic
+                        ? (T_ATM_R * std::pow(std::max(1e-12, p_cand / p_atm_abs), (n_poly - 1.0) / n_poly))
+                        : T_ATM_R;
+                    const double m_dot_out = computeCompressibleAirFlow(C_out, A_eff_out, p_cand, pr, T_cand);
                     // Passive venting to atmosphere cannot depressurise the pocket below p_atm_abs.
                     M_out = std::max(std::min(M0, M_atm_eq), std::max(0.0, M0 - m_dot_out * dt_));
-                    p_out = (M_out * R_AIR * T_ATM_R) / V_out;
+                    p_out = pocketPressure(M_out, V_out);
                 } else {
                     M_out = M0;
-                    p_out = (M_out * R_AIR * T_ATM_R) / V_out;
+                    p_out = pocketPressure(M_out, V_out);
                 }
 
                 const double H_pocket = n.elevation + (p_out / RHO_WATER_G) - H_ATM_FT;
