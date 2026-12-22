@@ -473,14 +473,121 @@ def _wntr_hydraulics(path: str) -> tuple[dict[str, float], dict[str, float]]:
 
 # ── Demand patterns and simple controls ───────────────────────────────────────
 
+def _parse_epanet_time_seconds(token: str) -> float | None:
+    """Parse an EPANET duration token (decimal hours or ``H:MM[:SS]``) into seconds."""
+    raw = token.strip()
+    if not raw:
+        return None
+    if ":" in raw:
+        parts = raw.split(":")
+        if len(parts) not in (2, 3):
+            return None
+        try:
+            hours = float(parts[0])
+            minutes = float(parts[1])
+            seconds = float(parts[2]) if len(parts) == 3 else 0.0
+        except ValueError:
+            return None
+        if hours < 0.0 or minutes < 0.0 or minutes >= 60.0 or seconds < 0.0 or seconds >= 60.0:
+            return None
+        return hours * 3600.0 + minutes * 60.0 + seconds
+    try:
+        hours = float(raw)
+    except ValueError:
+        return None
+    if hours < 0.0:
+        return None
+    return hours * 3600.0
+
+
+def _parse_clocktime_seconds(
+    time_tok: str,
+    ampm_tok: str | None = None,
+) -> float | None:
+    """Parse an EPANET clock time (12-h ``H:MM[:SS] AM|PM`` or 24-h) into seconds since midnight."""
+    raw = time_tok.strip()
+    if not raw:
+        return None
+    ampm = ampm_tok.strip().upper() if ampm_tok is not None else None
+    if ampm is not None and ampm not in ("AM", "PM"):
+        return None
+
+    if ":" in raw:
+        parts = raw.split(":")
+        if len(parts) not in (2, 3):
+            return None
+        try:
+            hours = int(parts[0])
+            minutes = int(parts[1])
+            seconds = float(parts[2]) if len(parts) == 3 else 0.0
+        except ValueError:
+            return None
+    else:
+        try:
+            hours = int(raw)
+        except ValueError:
+            return None
+        minutes = 0
+        seconds = 0.0
+
+    if minutes < 0 or minutes >= 60 or seconds < 0.0 or seconds >= 60.0:
+        return None
+
+    if ampm is not None:
+        if hours < 1 or hours > 12:
+            return None
+        hours = hours % 12
+        if ampm == "PM":
+            hours += 12
+    elif hours < 0 or hours >= 24:
+        return None
+
+    return hours * 3600.0 + minutes * 60.0 + seconds
+
+
+def _start_clocktime_seconds(sec: dict) -> float:
+    """EPANET ``[TIMES] Start ClockTime`` in seconds since midnight (default ``12:00 AM`` = 0)."""
+    for row in sec.get("TIMES", []):
+        if len(row) >= 3 and row[0].upper() == "START" and row[1].upper() == "CLOCKTIME":
+            ampm = row[3] if len(row) >= 4 else None
+            parsed = _parse_clocktime_seconds(row[2], ampm)
+            if parsed is not None:
+                return parsed
+    return 0.0
+
+
+def _clocktime_to_sim_seconds(target_s: float, start_clock_s: float) -> float:
+    """Convert clock-of-day seconds to elapsed simulation seconds from ``start_clock_s``."""
+    return (target_s - start_clock_s) % 86400.0
+
+
+def _parse_at_time_or_clocktime(
+    tokens: list[str],
+    start_clock_s: float,
+) -> float | None:
+    """Parse ``['AT', 'TIME', <t>]`` or ``['AT', 'CLOCKTIME', <t>, [AM|PM]]`` into seconds."""
+    if len(tokens) < 3 or tokens[0].upper() != "AT":
+        return None
+    kind = tokens[1].upper()
+    if kind == "TIME":
+        return _parse_epanet_time_seconds(tokens[2])
+    if kind == "CLOCKTIME":
+        ampm = tokens[3] if len(tokens) >= 4 and tokens[3].upper() in ("AM", "PM") else None
+        clock_s = _parse_clocktime_seconds(tokens[2], ampm)
+        if clock_s is None:
+            return None
+        return _clocktime_to_sim_seconds(clock_s, start_clock_s)
+    return None
+
+
 def _pattern_timestep_seconds(sec: dict) -> float:
-    """EPANET pattern timestep from [TIMES] (hours → seconds). Defaults to 1 hour."""
+    """EPANET pattern timestep from [TIMES] (hours or ``H:MM[:SS]`` → seconds). Defaults to 1 hour."""
     for row in sec.get("TIMES", []):
         if len(row) >= 3 and row[0].upper() == "PATTERN" and row[1].upper() == "TIMESTEP":
-            try:
-                return float(row[2]) * 3600.0
-            except ValueError:
-                break
+            parsed = _parse_epanet_time_seconds(row[2])
+            if parsed is not None and parsed > 0.0:
+                return parsed
+            break
     return 3600.0
 
 
@@ -503,11 +610,11 @@ def _parse_patterns(sec: dict) -> dict[str, list[float]]:
 
 
 def _parse_link_controls(sec: dict) -> list[tuple[str, str, float]]:
-    """Parse simple EPANET ``[CONTROLS]`` LINK STATUS rows.
+    """Parse EPANET ``[CONTROLS]`` ``LINK <id> STATUS OPEN|CLOSED AT TIME|CLOCKTIME ...`` rows.
 
-    Returns ``[(link_id, status, time_s), ...]`` with times converted from EPANET
-    hours to seconds.
+    Returns ``[(link_id, status, time_s), ...]`` with times in elapsed seconds.
     """
+    start_clock_s = _start_clocktime_seconds(sec)
     events: list[tuple[str, str, float]] = []
     for row in sec.get("CONTROLS", []):
         if len(row) < 7 or row[0].upper() != "LINK":
@@ -517,11 +624,8 @@ def _parse_link_controls(sec: dict) -> list[tuple[str, str, float]]:
         status = row[3].upper()
         if status not in ("OPEN", "CLOSED"):
             continue
-        if row[4].upper() != "AT" or row[5].upper() != "TIME":
-            continue
-        try:
-            time_s = float(row[6]) * 3600.0
-        except ValueError:
+        time_s = _parse_at_time_or_clocktime(row[4:], start_clock_s)
+        if time_s is None:
             continue
         events.append((row[1], status, time_s))
     return events
@@ -534,7 +638,7 @@ def _build_step_schedule(
     """Piecewise-constant schedule from ``(time_s, value)`` control events."""
     if not events:
         return [(0.0, initial)]
-    ordered = sorted(events)
+    ordered = sorted(events, key=lambda pair: pair[0])
     schedule: list[tuple[float, float]] = [(0.0, initial)]
     for t_s, value in ordered:
         if schedule and t_s <= schedule[-1][0]:
@@ -581,28 +685,28 @@ def _control_token_to_pct(token: str, *, is_pump: bool) -> float | None:
 
 
 def _parse_link_setting_controls(sec: dict) -> list[tuple[str, str, float]]:
-    """Parse EPANET ``[CONTROLS]`` shorthand and numeric SETTING AT TIME rows.
+    """Parse EPANET ``[CONTROLS]`` shorthand and numeric SETTING AT TIME|CLOCKTIME rows.
 
-    Supports both EPANET 2.2 shorthand ``LINK <id> <OPEN|CLOSED|num> AT TIME <h>``
-    and explicit ``LINK <id> SETTING <num> AT TIME <h>``.
+    Supports both EPANET 2.2 shorthand ``LINK <id> <OPEN|CLOSED|num> AT TIME|CLOCKTIME ...``
+    and explicit ``LINK <id> SETTING <num> AT TIME|CLOCKTIME ...``.
     """
+    start_clock_s = _start_clocktime_seconds(sec)
     events: list[tuple[str, str, float]] = []
     for row in sec.get("CONTROLS", []):
         if len(row) < 6 or row[0].upper() != "LINK":
             continue
         if len(row) >= 7 and row[2].upper() == "SETTING":
-            val_tok, at_tok, time_tok, t_raw = row[3], row[4], row[5], row[6]
+            val_tok = row[3]
+            at_tokens = row[4:]
         elif row[2].upper() != "STATUS":
-            val_tok, at_tok, time_tok, t_raw = row[2], row[3], row[4], row[5]
+            val_tok = row[2]
+            at_tokens = row[3:]
         else:
-            continue
-        if at_tok.upper() != "AT" or time_tok.upper() != "TIME":
             continue
         if _control_token_to_pct(val_tok, is_pump=False) is None:
             continue
-        try:
-            time_s = float(t_raw) * 3600.0
-        except ValueError:
+        time_s = _parse_at_time_or_clocktime(at_tokens, start_clock_s)
+        if time_s is None:
             continue
         events.append((row[1], val_tok.upper(), time_s))
     return events
@@ -635,22 +739,70 @@ def _parse_node_threshold_controls(
     return parsed
 
 
-def _parse_simple_rules(
+def _parse_rule_action(row: list[str]) -> tuple[str, str] | None:
+    """Parse ``THEN|ELSE|AND PUMP|VALVE|LINK <lid> STATUS|SETTING IS <val>`` -> ``(lid, val_tok)``."""
+    if (
+        len(row) != 6
+        or row[1].upper() not in ("PUMP", "VALVE", "LINK")
+        or row[3].upper() not in ("STATUS", "SETTING")
+        or row[4].upper() != "IS"
+    ):
+        return None
+    val_tok = row[5].upper()
+    if _control_token_to_pct(val_tok, is_pump=False) is None:
+        return None
+    return row[2], val_tok
+
+
+def _parse_system_time_clause(
+    row: list[str],
+    start_clock_s: float,
+) -> tuple[str, float] | None:
+    """Parse ``IF|AND SYSTEM TIME|CLOCKTIME <op> <val> [AM|PM]`` -> ``(op, time_s)``."""
+    if len(row) < 5 or row[1].upper() != "SYSTEM":
+        return None
+    sys_attr = row[2].upper()
+    op = row[3].upper()
+    if op not in ("IS", "=", "ABOVE", ">=", ">", "BELOW", "<=", "<"):
+        return None
+    event_t: float | None = None
+    if sys_attr == "TIME" and len(row) == 5:
+        event_t = _parse_epanet_time_seconds(row[4])
+    elif sys_attr == "CLOCKTIME" and len(row) in (5, 6):
+        ampm = row[5] if len(row) == 6 else None
+        clock_s = _parse_clocktime_seconds(row[4], ampm)
+        if clock_s is not None:
+            event_t = _clocktime_to_sim_seconds(clock_s, start_clock_s)
+    if event_t is None:
+        return None
+    return (op, event_t)
+
+
+def _parse_rules(
     sec: dict,
-) -> tuple[list[tuple[str, str, str, str, str, str, float]], int]:
-    """Parse simple single-clause EPANET ``[RULES]`` blocks.
+) -> tuple[
+    list[tuple[str, str, str, str, str, str, float, float]],
+    list[tuple[str, str, float, float]],
+    int,
+]:
+    """Parse supported EPANET ``[RULES]`` blocks.
 
-    Supported form::
+    Supports:
+    - Single-clause node threshold rules (``IF NODE|TANK|JUNCTION <nid> LEVEL|PRESSURE|HEAD ABOVE|BELOW <val>``)
+      with one or more ``THEN`` actions (``AND``), optional complementary ``ELSE`` actions, and
+      optional ``PRIORITY <num>``.
+    - Time-based rules (``IF SYSTEM TIME|CLOCKTIME IS|=|ABOVE|>= <t> [AM|PM]``) and two-clause
+      time-window rules (``IF SYSTEM TIME|CLOCKTIME ABOVE|>=|> <t1> AND SYSTEM TIME|CLOCKTIME BELOW|<=|< <t2>``)
+      with one or more ``THEN`` actions, optional ``ELSE`` actions (for time windows), and
+      optional ``PRIORITY <num>``.
 
-        RULE <name>
-        IF NODE|TANK|JUNCTION <nid> LEVEL|PRESSURE|HEAD ABOVE|BELOW <val>
-        THEN PUMP|VALVE|LINK <lid> STATUS|SETTING IS <OPEN|CLOSED|num>
-
-    Returns ``(parsed_rules, unsupported_count)``.
+    Unsupported composite premises (multi-condition node ``AND``/``OR``), non-zero ``THEN``+``ELSE``
+    pairs on the same link, or unrecognized syntax are counted in ``unsupported_count`` so the
+    caller emits an explicit ``UserWarning`` rather than silently approximating.
     """
     rows = sec.get("RULES", [])
     if not rows:
-        return [], 0
+        return [], [], 0
 
     blocks: list[tuple[str, list[list[str]]]] = []
     unsupported = 0
@@ -662,32 +814,123 @@ def _parse_simple_rules(
         else:
             unsupported += 1
 
-    parsed: list[tuple[str, str, str, str, str, str, float]] = []
+    start_clock_s = _start_clocktime_seconds(sec)
+    threshold_rules: list[tuple[str, str, str, str, str, str, float, float]] = []
+    time_events: list[tuple[str, str, float, float]] = []
+
     for rule_name, body in blocks:
-        if len(body) != 2:
+        if len(body) < 2 or body[0][0].upper() != "IF":
             unsupported += 1
             continue
-        if_row, then_row = body
+
+        cond_rows: list[list[str]] = []
+        then_rows: list[list[str]] = []
+        else_rows: list[list[str]] = []
+        priority = 0.0
+        state = "IF"
+        malformed = False
+
+        for row in body:
+            kw = row[0].upper()
+            if kw == "IF" and state == "IF" and not cond_rows:
+                cond_rows.append(row)
+            elif kw == "THEN" and state == "IF" and cond_rows:
+                state = "THEN"
+                then_rows.append(row)
+            elif kw == "ELSE" and state == "THEN" and then_rows:
+                state = "ELSE"
+                else_rows.append(row)
+            elif kw == "AND":
+                if state == "IF" and cond_rows:
+                    cond_rows.append(row)
+                elif state == "THEN":
+                    then_rows.append(row)
+                elif state == "ELSE":
+                    else_rows.append(row)
+                else:
+                    malformed = True
+                    break
+            elif kw == "PRIORITY" and len(row) == 2 and state in ("THEN", "ELSE"):
+                try:
+                    priority = float(row[1])
+                except ValueError:
+                    malformed = True
+                    break
+                state = "DONE"
+            else:
+                malformed = True
+                break
+
+        if malformed or not cond_rows or not then_rows:
+            unsupported += 1
+            continue
+
+        then_actions: list[tuple[str, str]] = []
+        else_actions: list[tuple[str, str]] = []
+        for r in then_rows:
+            act = _parse_rule_action(r)
+            if act is None:
+                malformed = True
+                break
+            then_actions.append(act)
+        for r in else_rows:
+            act = _parse_rule_action(r)
+            if act is None:
+                malformed = True
+                break
+            else_actions.append(act)
+        if malformed:
+            unsupported += 1
+            continue
+
+        if len(cond_rows) == 2:
+            # Two-clause SYSTEM TIME / CLOCKTIME AND time window: [t_start, t_end)
+            c0 = _parse_system_time_clause(cond_rows[0], start_clock_s)
+            c1 = _parse_system_time_clause(cond_rows[1], start_clock_s)
+            if c0 is None or c1 is None:
+                unsupported += 1
+                continue
+            lowers = [t for op, t in (c0, c1) if op in ("ABOVE", ">=", ">")]
+            uppers = [t for op, t in (c0, c1) if op in ("BELOW", "<=", "<")]
+            if len(lowers) != 1 or len(uppers) != 1 or lowers[0] >= uppers[0]:
+                unsupported += 1
+                continue
+            t_start, t_end = lowers[0], uppers[0]
+            if else_actions and t_start > 0.0:
+                for lid, val_tok in else_actions:
+                    time_events.append((lid, val_tok, 0.0, priority))
+            for lid, val_tok in then_actions:
+                time_events.append((lid, val_tok, t_start, priority))
+            for lid, val_tok in else_actions:
+                time_events.append((lid, val_tok, t_end, priority))
+            continue
+
+        if len(cond_rows) > 2:
+            unsupported += 1
+            continue
+
+        if_row = cond_rows[0]
+        # 1. Single-clause SYSTEM TIME / SYSTEM CLOCKTIME rule -> deterministic schedule events
+        if len(if_row) >= 5 and if_row[1].upper() == "SYSTEM":
+            if else_actions:
+                unsupported += 1
+                continue
+            parsed_sys = _parse_system_time_clause(if_row, start_clock_s)
+            if parsed_sys is None or parsed_sys[0] not in ("IS", "=", "ABOVE", ">="):
+                unsupported += 1
+                continue
+            event_t = parsed_sys[1]
+            for lid, val_tok in then_actions:
+                time_events.append((lid, val_tok, event_t, priority))
+            continue
+
+        # 2. Single-clause node threshold rule
         if (
             len(if_row) != 6
-            or if_row[0].upper() != "IF"
             or if_row[1].upper() not in ("NODE", "TANK", "JUNCTION")
             or if_row[3].upper() not in ("LEVEL", "PRESSURE", "HEAD")
             or if_row[4].upper() not in ("ABOVE", "BELOW")
         ):
-            unsupported += 1
-            continue
-        if (
-            len(then_row) != 6
-            or then_row[0].upper() != "THEN"
-            or then_row[1].upper() not in ("PUMP", "VALVE", "LINK")
-            or then_row[3].upper() not in ("STATUS", "SETTING")
-            or then_row[4].upper() != "IS"
-        ):
-            unsupported += 1
-            continue
-        val_tok = then_row[5].upper()
-        if _control_token_to_pct(val_tok, is_pump=False) is None:
             unsupported += 1
             continue
         try:
@@ -695,38 +938,100 @@ def _parse_simple_rules(
         except ValueError:
             unsupported += 1
             continue
-        parsed.append(
-            (
-                rule_name,
-                then_row[2],
-                val_tok,
-                if_row[2],
-                if_row[3].upper(),
-                if_row[4].upper(),
-                thr_val,
+
+        nid = if_row[2]
+        qty = if_row[3].upper()
+        comp = if_row[4].upper()
+        opp_comp = "BELOW" if comp == "ABOVE" else "ABOVE"
+
+        # Validate ELSE actions on the same link: ControlType.Threshold zeroes when inactive,
+        # so exact representation requires at least one of THEN/ELSE to be CLOSED (0%).
+        then_by_lid = {lid: tok for lid, tok in then_actions}
+        else_conflict = False
+        for lid, else_tok in else_actions:
+            if lid in then_by_lid:
+                t_pct = _control_token_to_pct(then_by_lid[lid], is_pump=False)
+                e_pct = _control_token_to_pct(else_tok, is_pump=False)
+                if t_pct is None or e_pct is None or (t_pct > 0.0 and e_pct > 0.0):
+                    else_conflict = True
+                    break
+        if else_conflict:
+            unsupported += 1
+            continue
+
+        emitted_lids: set[str] = set()
+        for idx, (lid, val_tok) in enumerate(then_actions):
+            suffix = "" if idx == 0 and len(then_actions) == 1 else f"_{idx}"
+            if lid in dict(else_actions):
+                # Binary THEN/ELSE on the same link: keep the non-zero side (exact Threshold semantics)
+                else_tok = dict(else_actions)[lid]
+                t_pct = _control_token_to_pct(val_tok, is_pump=False) or 0.0
+                e_pct = _control_token_to_pct(else_tok, is_pump=False) or 0.0
+                if t_pct > 0.0:
+                    threshold_rules.append(
+                        (f"{rule_name}{suffix}", lid, val_tok, nid, qty, comp, thr_val, priority)
+                    )
+                else:
+                    threshold_rules.append(
+                        (f"{rule_name}{suffix}", lid, else_tok, nid, qty, opp_comp, thr_val, priority)
+                    )
+                emitted_lids.add(lid)
+            else:
+                threshold_rules.append(
+                    (f"{rule_name}{suffix}", lid, val_tok, nid, qty, comp, thr_val, priority)
+                )
+
+        for idx, (lid, else_tok) in enumerate(else_actions):
+            if lid in emitted_lids:
+                continue
+            threshold_rules.append(
+                (f"{rule_name}_else_{idx}", lid, else_tok, nid, qty, opp_comp, thr_val, priority)
             )
-        )
-    return parsed, unsupported
+
+    return threshold_rules, time_events, unsupported
+
+
+def _parse_simple_rules(
+    sec: dict,
+) -> tuple[list[tuple[str, str, str, str, str, str, float]], int]:
+    """Parse simple single-clause EPANET ``[RULES]`` blocks (compatibility wrapper)."""
+    threshold_rules, _time_events, unsupported = _parse_rules(sec)
+    simple = [
+        (rule_id, lid, val_tok, nid, qty, comp, thr_val)
+        for rule_id, lid, val_tok, nid, qty, comp, thr_val, _prio in threshold_rules
+    ]
+    return simple, unsupported
 
 
 def _attach_control_rules(
     solver: MOCSolver,
-    raw_rules: list[tuple[str, str, str, str, str, str, float]],
+    raw_rules: list[tuple[str, str, str, str, str, str, float]]
+    | list[tuple[str, str, str, str, str, str, float, float]],
     nodes: dict[str, NodeInput],
     pump_link_ids: list[str],
     valve_link_ids: list[str],
     units: str,
 ) -> None:
-    """Register threshold or paired deadband :class:`ControlRuleInput` entries."""
+    """Register threshold or paired deadband :class:`ControlRuleInput` entries.
+
+    When multiple rules target the same ``(ctrl_id, nid, mon_qty)`` with the same
+    comparison direction (``ABOVE``/``BELOW``), the rule with the highest EPANET
+    ``priority`` wins deterministically.
+    """
     lf = _LEN_TO_FT[units]
     is_si = units in _SI_UNITS
 
     grouped: dict[
         tuple[str, str, str],
-        list[tuple[str, str, float, float]],
+        list[tuple[str, str, float, float, float]],
     ] = {}
 
-    for rule_id, lid, val_tok, nid, qty, comp, raw_val in raw_rules:
+    for item in raw_rules:
+        if len(item) == 8:
+            rule_id, lid, val_tok, nid, qty, comp, raw_val, priority = item
+        else:
+            rule_id, lid, val_tok, nid, qty, comp, raw_val = item
+            priority = 0.0
         is_pump = lid in pump_link_ids
         is_valve = lid in valve_link_ids
         if (not is_pump and not is_valve) or nid not in nodes:
@@ -747,16 +1052,25 @@ def _attach_control_rules(
             thr_us = (raw_val * lf / PSI_TO_FT_EXACT) if is_si else raw_val
 
         grouped.setdefault((ctrl_id, nid, mon_qty), []).append(
-            (rule_id, comp, thr_us, target_pct)
+            (rule_id, comp, thr_us, target_pct, priority)
         )
 
     for (ctrl_id, nid, mon_qty), entries in grouped.items():
-        if len(entries) == 2:
-            below = [e for e in entries if e[1] == "BELOW"]
-            above = [e for e in entries if e[1] == "ABOVE"]
+        # Resolve duplicate same-direction rules on the same (ctrl, node, qty) by priority
+        best_by_comp: dict[str, tuple[str, str, float, float, float]] = {}
+        for entry in entries:
+            comp = entry[1]
+            prev = best_by_comp.get(comp)
+            if prev is None or entry[4] >= prev[4]:
+                best_by_comp[comp] = entry
+        resolved = list(best_by_comp.values())
+
+        if len(resolved) == 2:
+            below = [e for e in resolved if e[1] == "BELOW"]
+            above = [e for e in resolved if e[1] == "ABOVE"]
             if len(below) == 1 and len(above) == 1 and below[0][2] < above[0][2]:
-                lo_id, _, lo_thr, lo_tgt = below[0]
-                hi_id, _, hi_thr, hi_tgt = above[0]
+                lo_id, _, lo_thr, lo_tgt, _ = below[0]
+                hi_id, _, hi_thr, hi_tgt, _ = above[0]
                 if lo_tgt > 0.0 and hi_tgt == 0.0:
                     cr = ControlRuleInput()
                     cr.id = f"{lo_id}_{hi_id}"
@@ -784,7 +1098,7 @@ def _attach_control_rules(
                     solver.add_control_rule(cr)
                     continue
 
-        for rule_id, comp, thr_us, target_pct in entries:
+        for rule_id, comp, thr_us, target_pct, _prio in resolved:
             cr = ControlRuleInput()
             cr.id = rule_id
             cr.type = ControlType.Threshold
@@ -814,8 +1128,10 @@ def _attach_import_schedules(
     *,
     nodes: dict[str, NodeInput] | None = None,
     units: str = "GPM",
+    reservoir_patterns: dict[str, str] | None = None,
+    reservoir_base_heads: dict[str, float] | None = None,
 ) -> None:
-    """Register demand / pump / valve schedules and threshold rules derived from the INP file."""
+    """Register demand / head / pump / valve schedules and threshold rules derived from the INP file."""
     dt_pat_s = _pattern_timestep_seconds(sec)
 
     for jid, base in base_demands.items():
@@ -828,11 +1144,33 @@ def _attach_import_schedules(
         ]
         solver.set_demand_schedule(jid, sched)
 
-    controls = _parse_link_controls(sec) + _parse_link_setting_controls(sec)
+    for rid, base_head in (reservoir_base_heads or {}).items():
+        pid = (reservoir_patterns or {}).get(rid)
+        if not pid or pid not in patterns or len(patterns[pid]) < 2:
+            continue
+        head_sched = [
+            (i * dt_pat_s, base_head * mult)
+            for i, mult in enumerate(patterns[pid])
+        ]
+        solver.set_head_schedule(rid, head_sched)
+
+    parsed_threshold_rules, rule_time_events, unsupported_rules = _parse_rules(sec)
+
+    # Combine [CONTROLS] time events (priority 0.0) and [RULES] SYSTEM TIME/CLOCKTIME events
+    timed_events: list[tuple[float, float, str, str]] = [
+        (time_s, 0.0, lid, tok)
+        for lid, tok, time_s in (_parse_link_controls(sec) + _parse_link_setting_controls(sec))
+    ]
+    timed_events.extend(
+        (time_s, prio, lid, tok) for lid, tok, time_s, prio in rule_time_events
+    )
+    # Sort by (time_s, priority) so higher-priority events override lower-priority at same time
+    timed_events.sort(key=lambda item: (item[0], item[1]))
+
     pump_events: dict[str, list[tuple[float, float]]] = {}
     valve_events: dict[str, list[tuple[float, float]]] = {}
 
-    for lid, tok, time_s in controls:
+    for time_s, _prio, lid, tok in timed_events:
         if lid in pump_link_ids:
             pct = _control_token_to_pct(tok, is_pump=True)
             assert pct is not None
@@ -855,13 +1193,12 @@ def _attach_import_schedules(
             solver.set_valve_schedule(f"_VALVE_{lid}", _build_step_schedule(init, events))
 
     threshold_controls = _parse_node_threshold_controls(sec)
-    simple_rules, unsupported_rules = _parse_simple_rules(sec)
     if nodes is not None:
-        raw_rules: list[tuple[str, str, str, str, str, str, float]] = [
-            (f"ctrl_{i}", lid, tok, nid, "AUTO", comp, val)
+        raw_rules: list[tuple[str, str, str, str, str, str, float, float]] = [
+            (f"ctrl_{i}", lid, tok, nid, "AUTO", comp, val, 0.0)
             for i, (lid, tok, nid, comp, val) in enumerate(threshold_controls)
         ]
-        raw_rules.extend(simple_rules)
+        raw_rules.extend(parsed_threshold_rules)
         if raw_rules:
             _attach_control_rules(
                 solver, raw_rules, nodes, pump_link_ids, valve_link_ids, units
@@ -1039,14 +1376,24 @@ def load_inp(
 
     _apply_pattern_demands(nodes, patterns, base_demands, demand_patterns)
 
+    reservoir_base_heads: dict[str, float] = {}
+    reservoir_patterns: dict[str, str] = {}
     for row in sec.get("RESERVOIRS", []):
         if len(row) < 2:
             continue
         nid  = row[0]
         head = float(row[1]) * lf
+        reservoir_base_heads[nid] = head
+        if len(row) >= 3:
+            reservoir_patterns[nid] = row[2]
         n = NodeInput()
         n.id = nid;  n.type = "PressureBoundary"
-        n.elevation = 0.0;  n.head = head
+        n.elevation = 0.0
+        rpid = reservoir_patterns.get(nid)
+        if rpid and rpid in patterns and patterns[rpid]:
+            n.head = head * patterns[rpid][0]
+        else:
+            n.head = head
         nodes[nid] = n
 
     for row in sec.get("TANKS", []):
@@ -1424,6 +1771,8 @@ def load_inp(
         valve_initial_setting,
         nodes=nodes,
         units=units,
+        reservoir_patterns=reservoir_patterns,
+        reservoir_base_heads=reservoir_base_heads,
     )
 
     non_link_controls = [
