@@ -69,19 +69,26 @@ def main() -> None:
     )
     parser.add_argument("--total-time", type=float, default=1.0)
     parser.add_argument("--dt", type=float, default=0.01)
+    parser.add_argument("--plots", action="store_true", help="Include matplotlib PNG figures")
     args = parser.parse_args()
 
     results = build_demo_solver().run(total_time=args.total_time, dt=args.dt)
     summary = m.summarize_study(results)
+    events = m.segment_transient_events(results, max_pressure=100.0, min_pressure=0.0)
 
-    print(m.format_study_table(summary))
-    print()
+    print(m.format_study_report(summary, events=events, title="Fast Valve Closure Study"))
 
-    args.out.mkdir(parents=True, exist_ok=True)
-    json_path = m.export_study_json(args.out / "study_summary.json", summary)
-    csv_paths = m.export_study_csv(args.out, summary)
-    print(f"Wrote {json_path}")
-    for label, path in csv_paths.items():
+    package = m.export_study_package(
+        args.out,
+        results,
+        summary=summary,
+        events=events,
+        title="Fast Valve Closure Study",
+        max_pressure=100.0,
+        min_pressure=0.0,
+        include_plots=args.plots,
+    )
+    for label, path in sorted(package.items()):
         print(f"Wrote {label}: {path}")
 
 

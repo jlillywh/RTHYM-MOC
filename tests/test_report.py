@@ -2,23 +2,33 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 from pathlib import Path
 
+import matplotlib
 import numpy as np
 import pytest
 
+matplotlib.use("Agg")
+
 import rthym_moc as m
 from rthym_moc.report import (
+    _detect_summary_unit_system,
     cavitation_summary,
     envelope_vs_chainage,
     export_study_csv,
     export_study_csv_si,
     export_study_json,
+    export_study_package,
+    format_study_report,
     format_study_table,
     format_study_table_si,
     head_to_pressure_kpa,
+    plot_node_time_histories,
+    plot_pressure_envelope,
     profile_point_extrema,
+    segment_transient_events,
     series_extrema,
     study_summary_to_si,
     summarize_study,
@@ -545,3 +555,243 @@ def test_format_study_table_with_acceptance():
     table_si = format_study_table_si(summary_si)
     assert "ENGINEERING SURGE ANALYSIS ACCEPTANCE REPORT" in table_si
     assert "FAILED" in table_si
+
+
+def test_segment_transient_events_us_si_gap_merge_and_edge_cases():
+    with pytest.raises(ValueError, match="merge_gap_s"):
+        segment_transient_events({"time": np.array([0.0])}, merge_gap_s=-0.1)
+
+    assert segment_transient_events({"time": np.array([])}) == []
+
+    t = np.array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+    results = {
+        "time": t,
+        "node_pressure": {
+            "J1": np.array([50.0, 120.0, 80.0, 130.0, -5.0, -15.0, 40.0]),
+            "J_BAD_LEN": np.array([1.0, 2.0]),
+        },
+        "node_cavitation": {
+            "J_CAV_ONLY": np.array([0, 0, 1, 1, 0, 0, 0]),
+            "J_CAV_BAD": np.array([1]),
+        },
+        "pipe_flow_gpm": {
+            "P1": np.array([100.0, 50.0, -30.0, -60.0, 20.0, 40.0, 80.0]),
+            "P_ZERO": np.array([0.0, 0.0, -10.0, 5.0, 0.0, 0.0, 0.0]),
+            "P_NEG": np.array([-50.0, -10.0, 25.0, -15.0, -30.0, -40.0, -50.0]),
+            "P_BAD": np.array([1.0]),
+        },
+    }
+    unmerged = segment_transient_events(
+        results,
+        max_pressure=100.0,
+        min_pressure=0.0,
+        vapor_pressure=-14.0,
+    )
+    over_unmerged = [e for e in unmerged if e["event_type"] == "overpressure"]
+    assert len(over_unmerged) == 2
+    assert over_unmerged[0]["peak_value"] == pytest.approx(120.0)
+    assert over_unmerged[1]["peak_value"] == pytest.approx(130.0)
+
+    cav_events = [e for e in unmerged if e["event_type"] == "cavitation"]
+    assert {e["element_id"] for e in cav_events} == {"J1", "J_CAV_ONLY"}
+
+    rev_by_pipe = {
+        e["element_id"]: e for e in unmerged if e["event_type"] == "flow_reversal"
+    }
+    assert set(rev_by_pipe.keys()) == {"P1", "P_ZERO", "P_NEG"}
+    assert rev_by_pipe["P1"]["peak_value"] == pytest.approx(-60.0)
+    assert rev_by_pipe["P_NEG"]["peak_value"] == pytest.approx(25.0)
+
+    merged = segment_transient_events(
+        results,
+        max_pressure=100.0,
+        min_pressure=0.0,
+        merge_gap_s=0.25,
+    )
+    over_merged = [e for e in merged if e["event_type"] == "overpressure"]
+    assert len(over_merged) == 1
+    assert over_merged[0]["start_time_s"] == pytest.approx(0.1)
+    assert over_merged[0]["end_time_s"] == pytest.approx(0.3)
+    assert over_merged[0]["peak_value"] == pytest.approx(130.0)
+    assert over_merged[0]["step_count"] == 2
+
+    # SI auto-detection
+    si_results = {
+        "time": np.array([0.0, 0.5, 1.0]),
+        "node_pressure_kpa": {"J1": np.array([300.0, 900.0, -20.0])},
+        "pipe_flow_m3s": {"P1": np.array([0.2, -0.05, 0.1])},
+    }
+    si_events = segment_transient_events(
+        si_results, max_pressure=800.0, min_pressure=0.0, unit_system="auto"
+    )
+    assert {e["event_type"] for e in si_events} == {
+        "overpressure",
+        "subatmospheric",
+        "flow_reversal",
+    }
+    assert all(
+        e["units"] == ("m3/s" if e["element_kind"] == "pipe" else "kPa")
+        for e in si_events
+    )
+
+
+def test_format_study_report_and_export_package_us_and_si(tmp_path: Path):
+    assert _detect_summary_unit_system({"nodes": {}, "pipes": {"P1": {"flow_m3s": {}}}}) == "si"
+    assert _detect_summary_unit_system({"nodes": {}, "pipes": {}}) == "us"
+
+    t = np.array([0.0, 0.05, 0.10, 0.15])
+    us_results = {
+        "time": t,
+        "node_head": {"J1": np.array([120.0, 260.0, 80.0, 110.0])},
+        "node_pressure": {"J1": np.array([52.0, 112.0, -5.0, 48.0])},
+        "node_cavitation": {"J1": np.array([0, 0, 1, 0])},
+        "pipe_flow_gpm": {"P1": np.array([250.0, 100.0, -40.0, 120.0])},
+    }
+    us_summary = summarize_study(us_results, max_pressure=100.0)
+    us_events = segment_transient_events(us_results, max_pressure=100.0, min_pressure=0.0)
+    md = format_study_report(us_summary, events=us_events, title="Test US Study")
+    assert "# Test US Study" in md
+    assert "Acceptance Screening" in md
+    assert "FAIL" in md
+    assert "overpressure" in md
+
+    md_empty_events = format_study_report(us_summary, events=[])
+    assert "No transient excursion events detected." in md_empty_events
+
+    pkg_us = export_study_package(
+        tmp_path / "pkg_us",
+        us_results,
+        max_pressure=100.0,
+        min_pressure=0.0,
+        include_plots=True,
+    )
+    assert set(pkg_us.keys()) >= {
+        "nodes",
+        "pipes",
+        "meta",
+        "events",
+        "report",
+        "manifest",
+        "pressure_envelope_plot",
+        "node_time_histories_plot",
+    }
+    for p in pkg_us.values():
+        assert p.exists() and p.stat().st_size > 0
+    manifest = json.loads(pkg_us["manifest"].read_text(encoding="utf-8"))
+    assert manifest["unit_system"] == "us"
+    assert manifest["event_count"] == len(us_events)
+
+    # SI results directly (already converted to SI keys)
+    si_results = {
+        "time": t,
+        "node_head_m": {"J1": np.array([35.0, 75.0, 25.0, 33.0])},
+        "node_pressure_kpa": {"J1": np.array([340.0, 720.0, -15.0, 320.0])},
+        "node_cavitation": {"J1": np.array([0, 0, 1, 0])},
+        "pipe_flow_m3s": {"P1": np.array([0.05, 0.02, -0.01, 0.03])},
+    }
+    pkg_si = export_study_package(
+        tmp_path / "pkg_si",
+        si_results,
+        max_pressure=650.0,
+        min_pressure=0.0,
+        include_plots=False,
+    )
+    assert pkg_si["nodes"].name == "node_envelopes_si.csv"
+    assert "SI" in pkg_si["report"].read_text(encoding="utf-8")
+
+    # SI export requested from US solver results, plus explicit precomputed summary/events + no-excursion case
+    pkg_si_from_us = export_study_package(
+        tmp_path / "pkg_si_from_us",
+        us_results,
+        unit_system="si",
+    )
+    assert pkg_si_from_us["nodes"].name == "node_envelopes_si.csv"
+
+    pkg_precomputed = export_study_package(
+        tmp_path / "pkg_pre",
+        us_results,
+        summary=us_summary,
+        events=us_events,
+    )
+    assert pkg_precomputed["report"].exists()
+
+    steady = {
+        "time": t,
+        "node_pressure": {"J1": np.array([50.0, 50.0, 50.0, 50.0])},
+        "pipe_flow_gpm": {"P1": np.array([100.0, 100.0, 100.0, 100.0])},
+    }
+    assert segment_transient_events(steady, max_pressure=100.0, min_pressure=0.0) == []
+
+
+def test_plotting_helpers_chainage_nodes_and_missing_matplotlib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import matplotlib.pyplot as plt
+
+    t = np.array([0.0, 0.1, 0.2])
+    us_results = {
+        "time": t,
+        "node_head": {"J1": np.array([100.0, 140.0, 90.0])},
+        "node_pressure": {"J1": np.array([43.0, 60.0, 39.0])},
+        "pipe_flow_gpm": {"P1": np.array([200.0, 150.0, 180.0])},
+        "pipe_profile_chainage_ft": {"P1": np.array([0.0, 100.0, 200.0])},
+        "pipe_profile_head": {
+            "P1": np.array([[100.0, 95.0, 90.0], [140.0, 130.0, 120.0], [90.0, 85.0, 80.0]])
+        },
+        "pipe_profile_pressure": {
+            "P1": np.array([[43.0, 41.0, 39.0], [60.0, 56.0, 52.0], [39.0, 37.0, 35.0]])
+        },
+    }
+    summary = summarize_study(us_results)
+
+    # Pipe chainage envelope (pressure) + existing ax + save_path
+    fig_ext, ax_ext = plt.subplots()
+    out_pipe = tmp_path / "pipe_env.png"
+    fig_ret, ax_ret = plot_pressure_envelope(
+        summary, pipe_id="P1", max_limit=65.0, min_limit=10.0, ax=ax_ext, save_path=out_pipe
+    )
+    assert fig_ret is fig_ext and ax_ret is ax_ext
+    assert out_pipe.exists() and out_pipe.stat().st_size > 0
+    plt.close(fig_ext)
+
+    # Pipe chainage head-only fallback
+    summary_head_only = summarize_study(
+        {
+            "time": t,
+            "node_head": {"J1": np.array([100.0, 140.0, 90.0])},
+            "pipe_flow_gpm": {"P1": np.array([200.0, 150.0, 180.0])},
+            "pipe_profile_chainage_ft": {"P1": np.array([0.0, 100.0])},
+            "pipe_profile_head": {
+                "P1": np.array([[100.0, 95.0], [140.0, 130.0], [90.0, 85.0]])
+            },
+        }
+    )
+    fig_h, ax_h = plot_pressure_envelope(summary_head_only, pipe_id="P1")
+    assert "Head" in ax_h.get_ylabel()
+    plt.close(fig_h)
+
+    with pytest.raises(KeyError, match="NO_PIPE"):
+        plot_pressure_envelope(summary, pipe_id="NO_PIPE")
+
+    # Node time histories (head + custom ax + unknown node)
+    fig_t, ax_t = plt.subplots()
+    fig_t2, _ = plot_node_time_histories(
+        us_results, node_ids=["J1"], quantity="head", max_limit=150.0, min_limit=80.0, ax=ax_t
+    )
+    assert fig_t2 is fig_t
+    plt.close(fig_t)
+
+    with pytest.raises(KeyError, match="MISSING"):
+        plot_node_time_histories(us_results, node_ids=["MISSING"])
+
+    # Missing matplotlib raises clear ImportError
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name.startswith("matplotlib"):
+            raise ImportError("no matplotlib")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(ImportError, match="matplotlib is required"):
+        plot_pressure_envelope(summary)
