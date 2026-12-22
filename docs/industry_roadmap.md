@@ -175,7 +175,7 @@ gaps are closed.
 ### 9. Additional surge devices and specialty outputs
 
 - Priority: `P2`
-- Status: `In progress`
+- Status: `Done`
 - Why it matters: industrial tools often distinguish themselves with dedicated
   device libraries and specialty calculations.
 - Deliverables:
@@ -186,7 +186,7 @@ gaps are closed.
   - `rthym_moc.forces`: `dead_end_thrust_series`, `bend_thrust_series`, `reducer_thrust_series`, `unbalanced_pipe_force_series`, `summarize_pipe_forces`, `format_force_table` (US lbf + SI kN)
   - `rthym_moc.sizing`: `size_valve_closure_time`, `size_hydropneumatic_tank`, `size_air_valve`, `size_relief_valve`
   - `examples/surge_forces_and_sizing.py` + `tests/test_forces_and_sizing.py`
-  - Remaining: surge anticipation valve (SAV) dedicated C++ boundary model
+  - `SurgeAnticipationValve` (`SAV`) dual-pilot C++ boundary model (`set_head` high-pressure relief + `low_set_head` / `sav_hold_time` anticipatory open-and-hold + slow controlled `closing_time` ramp, Python/WASM bindings, `node_si` SI kwargs, `tests/test_surge_anticipation_valve.py`)
 
 ### 10. Packaging and delivery improvements for broader adoption
 

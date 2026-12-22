@@ -212,6 +212,8 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
         .property("valve_curve", &NodeInput::valve_curve)
         .property("valve_curve_exponent", &NodeInput::valve_curve_exponent)
         .property("set_head", &NodeInput::set_head)
+        .property("low_set_head", &NodeInput::low_set_head)
+        .property("sav_hold_time", &NodeInput::sav_hold_time)
         .property("opening_time", &NodeInput::opening_time)
         .property("closing_time", &NodeInput::closing_time)
         .property("tailwater_depth", &NodeInput::tailwater_depth)

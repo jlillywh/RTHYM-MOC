@@ -47,6 +47,7 @@ NodeType parseNodeType(const std::string& s) {
     if (s == "InflowNode")          return NodeType::InflowNode;
     if (s == "OutflowNode")         return NodeType::OutflowNode;
     if (s == "SurgeReliefValve" || s == "SRV") return NodeType::SurgeReliefValve;
+    if (s == "SurgeAnticipationValve" || s == "SAV") return NodeType::SurgeAnticipationValve;
     return NodeType::Junction;
 }
 
@@ -67,6 +68,7 @@ std::string nodeTypeToStr(NodeType t) {
         case NodeType::InflowNode:          return "InflowNode";
         case NodeType::OutflowNode:         return "OutflowNode";
         case NodeType::SurgeReliefValve:    return "SurgeReliefValve";
+        case NodeType::SurgeAnticipationValve: return "SurgeAnticipationValve";
         default:                            return "Junction";
     }
 }
@@ -638,6 +640,7 @@ double MOCSolver::getInitialHead(const NodeState& ns) const {
             // (steady state: no orifice pressure drop).
             return n.head;
         case NodeType::SurgeReliefValve:
+        case NodeType::SurgeAnticipationValve:
             return n.head;
         default:
             // For Junction / InflowNode / OutflowNode the user supplies the
@@ -728,8 +731,11 @@ void MOCSolver::initGrid() {
                 ns.gas_constant = 0.0;
             }
         }
-        if (ns.input.type == NodeType::SurgeReliefValve) {
+        if (ns.input.type == NodeType::SurgeReliefValve ||
+            ns.input.type == NodeType::SurgeAnticipationValve) {
             ns.valve_position = 0.0; // Starts closed
+            ns.sav_hold_remaining_s = 0.0;
+            ns.sav_low_latched = false;
         }
         ns.pdd_ref_head_drop_ft = std::max(0.0, getInitialHead(ns) - ns.input.elevation);
         if (ns.input.type == NodeType::Pump) {
@@ -973,7 +979,8 @@ void MOCSolver::initGrid() {
                 auto is_device = [&](int node_idx) {
                     const auto& inp = nodes_[node_idx].input;
                     const NodeType t = inp.type;
-                    if (t == NodeType::SurgeReliefValve && inp.set_head <= 0.0) {
+                    if ((t == NodeType::SurgeReliefValve || t == NodeType::SurgeAnticipationValve) &&
+                        inp.set_head <= 0.0) {
                         // Legacy SRV input stored trigger head in NodeInput::head rather
                         // than hydraulic head; infer pipe endpoint from the neighbor.
                         return true;
@@ -2345,7 +2352,8 @@ void MOCSolver::stepMOC() {
             break;
         }
 
-        case NodeType::SurgeReliefValve: {
+        case NodeType::SurgeReliefValve:
+        case NodeType::SurgeAnticipationValve: {
             double sum_AB = 0.0;
             double sum_AB_C = 0.0;
             for (int pi : in_pipes) {
@@ -2401,9 +2409,25 @@ void MOCSolver::stepMOC() {
             // rate-limited by opening_time and closing_time.
             const double overpressure_band_ft =
                 std::max(5.0, 0.10 * std::max(1.0, H_trigger - n.elevation));
-            const double pos_target = (H_sense > H_trigger)
+            const double pos_high = (H_sense > H_trigger)
                 ? std::clamp((H_sense - H_trigger) / overpressure_band_ft, 0.0, 1.0)
                 : 0.0;
+
+            double pos_low = 0.0;
+            if (n.type == NodeType::SurgeAnticipationValve && n.low_set_head > 0.0) {
+                if (!ns.sav_low_latched && H_sense < n.low_set_head) {
+                    // Edge-triggered low-pressure anticipation trip: open and hold for sav_hold_time
+                    // so the valve's own discharge drawdown cannot infinitely re-latch it open.
+                    ns.sav_low_latched = true;
+                    ns.sav_hold_remaining_s = std::max(0.0, n.sav_hold_time);
+                }
+                if (ns.sav_hold_remaining_s > 0.0) {
+                    pos_low = 1.0;
+                    ns.sav_hold_remaining_s = std::max(0.0, ns.sav_hold_remaining_s - dt_);
+                }
+            }
+
+            const double pos_target = std::max(pos_high, pos_low);
 
             if (pos_target > prev_pos) {
                 const double t_open = std::max(dt_, n.opening_time);
@@ -2417,6 +2441,13 @@ void MOCSolver::stepMOC() {
 
             double Q_srv = 0.0;
             const double H_P = solve_srv_head(ns.valve_position, Q_srv);
+            if (n.type == NodeType::SurgeAnticipationValve &&
+                ns.sav_low_latched &&
+                ns.sav_hold_remaining_s <= 0.0 &&
+                ns.valve_position <= 1e-6 &&
+                H_P >= n.low_set_head) {
+                ns.sav_low_latched = false;
+            }
 
             for (int pi : in_pipes) {
                 set_downstream(pi, H_P);
@@ -4726,7 +4757,9 @@ StepSnapshot MOCSolver::capture_step_snapshot() const {
         if (n.type == NodeType::HydropneumaticTank) {
             node.tank_flow_gpm = ns.tank_flow_gpm;
         }
-        if (n.type == NodeType::CheckValve || n.type == NodeType::SurgeReliefValve) {
+        if (n.type == NodeType::CheckValve ||
+            n.type == NodeType::SurgeReliefValve ||
+            n.type == NodeType::SurgeAnticipationValve) {
             node.valve_position = ns.valve_position;
         }
         node.min_head_ft = ns.envelope_initialized ? ns.min_head_ft : h;
