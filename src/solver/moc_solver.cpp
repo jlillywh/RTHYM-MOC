@@ -1439,69 +1439,6 @@ void MOCSolver::resolveDevicePorts() {
 
 namespace {
 
-constexpr double H_CAVITY_ENTER_TOL_FT = 0.10 * PSI_TO_FT;
-constexpr double H_CAVITY_LEAVE_TOL_FT = 0.50 * PSI_TO_FT;
-
-void stepInteriorSegmentDvcm(
-    PipeSegmentState& seg,
-    double H_candidate,
-    double H_vap_j,
-    double cavity_capacity_ft3,
-    double dt_s,
-    double segment_conductance_cfs_per_ft) {
-    const bool enter_cavity = H_candidate <= (H_vap_j - H_CAVITY_ENTER_TOL_FT);
-    const bool leave_cavity = H_candidate >= (H_vap_j + H_CAVITY_LEAVE_TOL_FT);
-    const double imbalance_cfs =
-        std::abs(segment_conductance_cfs_per_ft * (H_candidate - H_vap_j));
-    const double max_step_delta_ft3 = 0.25 * cavity_capacity_ft3;
-    const double bounded_step_delta_ft3 = std::min(imbalance_cfs * dt_s, max_step_delta_ft3);
-
-    switch (seg.cavity_regime) {
-        case CavityRegime::LiquidFull:
-            if (enter_cavity) {
-                seg.cavity_regime = CavityRegime::CavityActive;
-                seg.cavity_active = true;
-                seg.cavity_volume_ft3 = std::min(
-                    cavity_capacity_ft3,
-                    std::max(0.0, seg.cavity_volume_ft3 + bounded_step_delta_ft3));
-            } else {
-                seg.cavity_active = false;
-                seg.cavity_volume_ft3 = 0.0;
-                seg.cavity_consecutive_collapses = 0;
-            }
-            break;
-        case CavityRegime::CavityActive:
-            if (leave_cavity) {
-                seg.cavity_regime = CavityRegime::CollapseTransition;
-                seg.cavity_active = false;
-                seg.cavity_volume_ft3 =
-                    std::max(0.0, seg.cavity_volume_ft3 - bounded_step_delta_ft3);
-                seg.cavity_collapsed_this_step = true;
-                seg.cavity_collapse_count += 1;
-                seg.cavity_consecutive_collapses += 1;
-            } else {
-                seg.cavity_active = true;
-                seg.cavity_volume_ft3 = std::min(
-                    cavity_capacity_ft3,
-                    std::max(0.0, seg.cavity_volume_ft3 + bounded_step_delta_ft3));
-            }
-            break;
-        case CavityRegime::CollapseTransition:
-            if (seg.cavity_volume_ft3 <= bounded_step_delta_ft3 &&
-                H_candidate >= (H_vap_j - H_CAVITY_ENTER_TOL_FT)) {
-                seg.cavity_regime = CavityRegime::LiquidFull;
-                seg.cavity_active = false;
-                seg.cavity_volume_ft3 = 0.0;
-                seg.cavity_consecutive_collapses = 0;
-            } else {
-                seg.cavity_active = false;
-                seg.cavity_volume_ft3 =
-                    std::max(0.0, seg.cavity_volume_ft3 - bounded_step_delta_ft3);
-            }
-            break;
-    }
-}
-
 [[noreturn]] void throwInteriorDvcmInstability(
     const std::string& pipe_id,
     int grid_index,

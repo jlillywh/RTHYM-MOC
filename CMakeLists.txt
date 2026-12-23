@@ -18,7 +18,8 @@ add_library(rthym_core INTERFACE)
 target_include_directories(rthym_core INTERFACE "${RTHYM_SOLVER_DIR}")
 target_compile_options(rthym_core INTERFACE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O3 -funroll-loops>
-    $<$<CXX_COMPILER_ID:MSVC>:/O2 /EHsc>
+    $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+    $<$<AND:$<CXX_COMPILER_ID:MSVC>,$<NOT:$<CONFIG:Debug>>>:/O2>
 )
 if("$ENV{RTHYM_MOC_NATIVE_OPT}" STREQUAL "1")
     target_compile_options(rthym_core INTERFACE
