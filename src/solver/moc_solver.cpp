@@ -3169,9 +3169,9 @@ void MOCSolver::stepMOC() {
                 set_port(pUp, H_up);
                 set_port(pDn, H_dn);
             } else {
-                // Multi-pipe pump:
+                // Multi-pipe / wet-well pump:
                 double alpha = spd / 100.0;
-                if (!n.has_power) {
+                if (!n.has_power && n.inertia_wr2 <= 0.0) {
                     alpha = 0.0;
                     ns.input.current_speed = 0.0;
                 }
@@ -3198,9 +3198,11 @@ void MOCSolver::stepMOC() {
                     // curve H_out = H_suction + s^2 * H_shutoff - c_curve * Q * |Q| coupled
                     // with each discharge pipe's C- characteristic instead of constant head.
                     const double H_shutoff = ns.has_custom_pump_curve ? ns.pump_curve_a : (4.0 / 3.0) * H_D;
-                    const double c_curve = ns.has_custom_pump_curve
+                    const double c_curve = (ns.has_custom_pump_curve && ns.custom_pump_power_law && std::abs(ns.pump_curve_c - 2.0) < 0.25)
                         ? (ns.pump_curve_b / (GPM_TO_CFS * GPM_TO_CFS))
-                        : (H_D / (3.0 * std::max(Q_D_cfs * Q_D_cfs, 1e-12)));
+                        : (ns.has_custom_pump_curve && ns.pump_runout_q_gpm > 1e-3)
+                            ? (H_shutoff / std::max(std::pow(ns.pump_runout_q_gpm * GPM_TO_CFS, 2.0), 1e-12))
+                            : (H_D / (3.0 * std::max(Q_D_cfs * Q_D_cfs, 1e-12)));
                     const double H_suction = std::max(n.elevation, getInitialHead(ns) - H_D);
                     double Q_sum = 0.0;
                     for (int pi : out_pipes) {
