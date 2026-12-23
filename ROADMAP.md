@@ -87,52 +87,62 @@ validation report:
 
 ---
 
-## Next (Ready Queue)
+## Completed (2026-12-22 Night Shift — `feat/verification-roadmap-and-suite`)
+
+All 14 initial Next items plus Fallback Pool edge-case testing were completed:
+
+- [x] 1. Fix MSVC Debug build (`/O2` + `/RTC1`) & remove unused `stepInteriorSegmentDvcm` (`3073749`)
+- [x] 2. Add analytical series-pipe & branched-junction transmission/reflection verification suite (`871a7ed`)
+- [x] 3. Add hydropneumatic tank analytical oscillation & energy-balance verification (`2603984`)
+- [x] 4. Add spatial/temporal $h$-convergence & Courant-number interpolation study tests (`49a534a`)
+- [x] 5. Add global & local mass-conservation and mechanical-energy conservation test suite (`2a1f4c9`)
+- [x] 6. Fix altitude-aware `HydropneumaticTank` `gas_pressure_psi` and `Standpipe` `tank_flow_gpm` telemetry (`eccef6d`)
+- [x] 7. Fix wet-well / multi-pipe `Pump` rotational inertia coast-down on power outage (`b221129`)
+- [x] 8. Fix `PRV`/`PSV`/`PBV` DVCM state preservation and active-mode vapor-floor handling (`9063e5c`)
+- [x] 9. Fix `total_time == 0` envelope init and `chainage_air_valve` pipe/air-valve field preservation (`505e468`)
+- [x] 10. Add Bergant–Simpson Adelaide grid-refinement, friction-model & mid-pipe verification tests (`fdf97e0`)
+- [x] 11. Add deterministic seeded property-based & fuzz test suite for MOC topologies and devices (`407f524`)
+- [x] 12. Add multi-timescale surge-to-extended-operations stability & drift verification (`a52399c`)
+- [x] 13. Expand native C++ Doctest suite from 6 to 16 tests / 3,689 assertions (`649e2ef`)
+- [x] 14. Build performance profiling harness (`scripts/profile_moc_engine.py`) and publish `docs/verification_report.md` (`9db4243`)
+- [x] Fallback A. AirValve high-altitude polytropic/anti-slam and 4-quadrant Pump Suter edge-case suite (`570ff9c`)
+
+---
+
+## Next (Ready Queue — Wave 2)
 
 Execute top-down on feature branches. Never loosen tolerances or regenerate
 baselines; every fix gets a regression test.
 
-1. **Fix MSVC Debug build (`/O2` + `/RTC1`) & remove unused `stepInteriorSegmentDvcm`**
-   - *Done when:* `CMakeLists.txt` gates `/O2` to non-Debug MSVC configs, dead `stepInteriorSegmentDvcm` is removed from `src/solver/moc_solver.cpp`, both `cmake --build build --config Debug` and `Release` succeed cleanly with zero errors, and `ctest` passes in both configs.
+1. **Audit & interpolate unsteady friction at characteristic feet in `interpolation_mode=True` ($Cr < 1$)**
+   - *Done when:* `moc_solver.cpp` interpolates `usf_A`/`usf_B` along the $C^+/C^-$ characteristic foot when `interpolation_mode_ == true` (for `VardyBrownIIR`, `Vitkovsky`, `BrunoneIIR`), verified by a Courant-sweep accuracy test showing improved $Cr < 1$ convergence against $Cr = 1.0$ without regressing any existing test.
 
-2. **Add analytical series-pipe & branched-junction transmission/reflection verification suite**
-   - *Done when:* `tests/test_analytical_wave_mechanics.py` verifies exact Wylie & Streeter / Chaudhry reflection & transmission coefficients ($T, R$) for diameter/wave-speed step transitions, 3-pipe Y-junctions, dead-end pressure doubling ($\Delta H = 2\Delta H_{\text{inc}}$), and matched-impedance non-reflecting orifice termination within `< 0.5%`, and passes in CI.
+2. **Add analytical viscoelastic frequency-domain dispersion & Covas (2005) quantitative peak/period check**
+   - *Done when:* `tests/test_viscoelastic_dispersion_verification.py` verifies single- and multi-element Kelvin–Voigt effective wave speed $a_{\text{eff}}(\omega)$ and attenuation against the closed-form complex wave-number dispersion relation within `< 2%`.
 
-3. **Add hydropneumatic tank analytical oscillation & energy-balance verification**
-   - *Done when:* `tests/test_hpt_analytical_verification.py` verifies linearized small-amplitude natural frequency $\omega_n = \sqrt{n g H_{g,\text{abs},0} A_p / (L V_{g,0})}$ (within `< 2%`) and finite-amplitude frictionless polytropic energy-balance excursion bounds across $n \in \{1.0, 1.2, 1.4\}$, plus exact `C = H_g_abs * V_g^n` conservation.
+3. **Add Thorley dynamic check-valve slam analytical formula $\Delta H = a V_R / g$ direct verification**
+   - *Done when:* `tests/test_check_valve_slam_analytical.py` verifies downstream pressure jump $\Delta H_{\text{slam}}$ against exact $a V_R / g$ across `Nozzle`, `DualPlate`, `TiltingDisc`, `Swing`, and `Custom` presets within `< 5%`.
 
-4. **Add spatial/temporal $h$-convergence & Courant-number interpolation study tests**
-   - *Done when:* `tests/test_convergence_and_courant.py` runs an automated grid-refinement sweep ($N = 10, 20, 40, 80, 160$) verifying monotonic $L_2$/$L_\infty$ error reduction and measured convergence rate $\ge 0.9$ on smooth closure, plus a Courant sweep ($Cr \in \{0.3, 0.5, 0.75, 0.9, 1.0\}$) verifying bounded monotonic interpolation damping and zero wave-speed distortion vs wave-speed-adjusted MOC.
+4. **Resolve `rthym_moc/sizing.py` `recommended_loss_coeff_in/out` ($K$-factor vs $C_d$ convention) pending CEO approval**
+   - *Done when:* CEO confirms whether `recommended_loss_coeff_in/out` should return orifice discharge coefficients $C_d \in (0, 1]$ matching `NodeInput` (`loss_coeff_in < loss_coeff_out`, e.g., `0.4` / `0.7`) or be renamed, and `sizing.py` + `tests/test_forces_and_sizing.py` are updated with a physics test proving inflow damping > outflow resistance.
 
-5. **Add global & local mass-conservation and mechanical-energy conservation test suite**
-   - *Done when:* `tests/test_mass_and_energy_conservation.py` verifies mass balance (Kirchhoff junction continuity, standpipe $\Delta V = \int Q\,dt$, HPT $\Delta V_g = -\int Q\,dt$, DVCM cavity growth/collapse volume integral) and mechanical energy conservation in frictionless standing waves (< 1% drift over 5 periods) plus strict non-creation of energy (passive decay) across `Steady`, `QuasiSteady`, `VardyBrownIIR`, `Vitkovsky`, and viscoelastic walls.
+5. **Audit `QuasiSteady` Hazen–Williams inner-loop performance (`exp(-0.148 * log(|V|))`)**
+   - *Done when:* Profiling identifies whether a fast power approximation or cached coefficient speeds up `QuasiSteady` by > 25% while keeping head traces identical within `1e-9 ft`, verified by `scripts/profile_moc_engine.py` and full pytest suite.
 
-6. **Fix altitude-aware `HydropneumaticTank` `gas_pressure_psi` and `Standpipe` `tank_flow_gpm` telemetry**
-   - *Done when:* `moc_solver.cpp` uses `H_ATM_FT` (`atmospheric_head_ft_`) instead of hardcoded `33.9` in `HydropneumaticTank::gas_pressure_psi`, updates `ns.tank_flow_gpm = net_Q / GPM_TO_CFS` in `Standpipe` (and `0.0` when drained), and dedicated regression tests verify exact steady-state `gas_pressure_psi` at 5,000 ft elevation and live `get_node_tank_flow_gpm()` on a standpipe.
+6. **Add EPANET `[RULES]` multi-condition node premises (`AND`/`OR`) and import parity tests**
+   - *Done when:* Remaining `docs/industry_roadmap.md` item 4 gap (multi-condition node `[RULES]`) is implemented in `rthym_moc/epanet.py` with 100% coverage and deterministic control-sequence tests.
 
-7. **Fix wet-well / multi-pipe `Pump` rotational inertia coast-down on power outage**
-   - *Done when:* `moc_solver.cpp` preserves `alpha = spd / 100.0` when `!n.has_power && n.inertia_wr2 > 0.0` in the non-inline pump branch so wet-well source pumps with finite `inertia_wr2` coast down smoothly instead of snapping to 0% speed in one step, verified by a regression test comparing `inertia_wr2 = 0` vs `inertia_wr2 > 0` coast-down speed and downsurge attenuation.
+7. **Add WASM parity verification in local CI if Emscripten toolchain is installed on TRADMAN**
+   - *Done when:* `bash build_wasm.sh` and `pytest -q bindings/wasm/tests --override-ini='addopts='` pass locally and verify parity with C++ fixes from Wave 1 (HPT altitude, Standpipe flow, wet-well pump inertia, PRV/PSV/PBV DVCM).
 
-8. **Fix `PRV`/`PSV`/`PBV` DVCM state preservation and active-mode vapor-floor handling**
-   - *Done when:* `moc_solver.cpp` includes `PRV`/`PSV`/`PBV` in `is_dvcm_supported` so throttled DVCM cavity volumes/collapses are not overwritten post-step, fixes the active-mode `H_dn < H_vap` clamp so upstream head is not spuriously collapsed to `H_vap` (and supports DVCM in active mode), and regression tests verify both throttled and active-mode cavitation at PRV/PSV/PBV nodes without breaking any existing PCV tests.
+8. **Add multi-device energy-conservation audit (Pipe + Standpipe + HPT total system energy)**
+   - *Done when:* `tests/test_mass_and_energy_conservation.py` includes a full coupled system energy invariant combining pipe elastic/kinetic energy + standpipe gravitational potential energy $\frac{1}{2} A_s (H_s - H_0)^2$ + HPT polytropic gas compression work, conserved within `< 1.5%`.
 
-9. **Fix `total_time == 0` envelope init and `chainage_air_valve` pipe/air-valve field preservation**
-   - *Done when:* `MOCSolver::run(total_time=0.0)` reports initial heads/pressures in `node_min/max_head_ft` (not `0.0`), `chainage_air_valve._copy_pipe()` preserves `friction_formula`, `creep_compliance`, and `retardation_times`, `_make_air_valve_node()` forwards `air_polytropic_n`, `air_anti_slam_diameter`, and `air_float_switch_psi`, with regression tests keeping `rthym_moc` at 100% coverage.
+9. **Add C++ sanitizers / strict-warning audit (`-Wall -Wextra -Wpedantic` / `/W4`)**
+   - *Done when:* `src/solver/moc_solver.cpp` compiles cleanly under MSVC `/W4` (and GCC/Clang `-Wall -Wextra` in CI) with zero unused-variable, sign-conversion, or dead-code warnings.
 
-10. **Add Bergant–Simpson Adelaide grid-refinement, friction-model & mid-pipe verification tests**
-    - *Done when:* `tests/test_bergant_adelaide_extended.py` verifies both moderate and severe Adelaide column-separation cases across grid refinement ($N = 8, 16, 32$) and friction models (`Steady`, `QuasiSteady`, `VardyBrownIIR`, `Vitkovsky`), checking valve AND mid-pipe ($x = L/2$) cavitation/collapse physics, cavity mass closure, and convergence stability.
-
-11. **Add deterministic seeded property-based & fuzz test suite for MOC topologies and devices**
-    - *Done when:* `tests/test_property_and_fuzz.py` executes 50+ deterministic seeded randomized networks (series, branched, looped; randomized lengths, diameters, elevations, friction formulas, valve/pump/tank/HPT/air-valve/SRV/SAV/CV/PRV devices; DVCM & LegacyClamp; interpolation on/off) verifying finiteness, physical bounds, envelope-vs-trace exact agreement, deterministic bit-identical reruns, and US-vs-SI equivalence.
-
-12. **Add multi-timescale surge-to-extended-operations stability & drift verification**
-    - *Done when:* `tests/test_multi_timescale_stability.py` exercises millisecond MOC valve/pump transients transitioning into long quiet holds and slow operational demand/head schedules (60–120 s at fine `dt`, plus mid-run `dt` stepping via `initGrid`/`stepMOC`), asserting bounded steady-state convergence, zero secular drift, and smooth control-rule/schedule handoff.
-
-13. **Expand native C++ Doctest suite (`tests/cpp/test_core.cpp`)**
-    - *Done when:* `tests/cpp/test_core.cpp` grows from 6 to 15+ native C++ tests covering Joukowsky surge, series-pipe wave reflection, junction Kirchhoff continuity, DVCM cavity growth/collapse, HPT altitude pressure, standpipe `tank_flow_gpm`, wet-well pump inertia coast-down, PRV/PSV/PBV cavitation, viscoelastic creep, and invalid-input exceptions, all passing via `ctest`.
-
-14. **Build performance profiling harness and publish `docs/verification_report.md`**
-    - *Done when:* `scripts/profile_moc_engine.py` runs cleanly and benchmarks setup vs solve throughput across friction models, cavitation modes, viscoelastic walls, interpolation, and `LP-PERF-01` (with `pytest -m slow tests/test_long_pipeline_perf.py` verified), and `docs/verification_report.md` documents quantitative results for all milestones with exact commands and tolerances.
+10. **Add long-duration multi-event DVCM fatigue & air-valve hysteresis soak test (`@pytest.mark.slow`)**
+    - *Done when:* A slow soak test runs 10+ consecutive pump-trip/restart cycles with combined interior DVCM + polytropic anti-slam air valves + SAV, verifying zero state drift, zero negative volumes, and bounded cavity/air-mass closure.
 
 ---
 
