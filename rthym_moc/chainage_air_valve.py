@@ -109,11 +109,14 @@ def _copy_pipe(pipe: PipeInput) -> PipeInput:
     out.length = pipe.length
     out.diameter = pipe.diameter
     out.roughness = pipe.roughness
+    out.friction_formula = pipe.friction_formula
     out.minor_loss = pipe.minor_loss
     out.flow_gpm = pipe.flow_gpm
     out.wall_thickness = pipe.wall_thickness
     out.youngs_modulus = pipe.youngs_modulus
     out.poissons_ratio = pipe.poissons_ratio
+    out.creep_compliance = list(pipe.creep_compliance)
+    out.retardation_times = list(pipe.retardation_times)
     out.elevation_profile = list(pipe.elevation_profile)
     out.interior_dvcm_chainages_ft = list(pipe.interior_dvcm_chainages_ft)
     return out
@@ -134,6 +137,9 @@ def _make_air_valve_node(
     node.diameter = float(air_valve_kwargs.get("diameter", 6.0))
     node.air_release_diameter = float(air_valve_kwargs.get("air_release_diameter", 0.25))
     node.air_release_head = float(air_valve_kwargs.get("air_release_head", 0.0))
+    node.air_polytropic_n = float(air_valve_kwargs.get("air_polytropic_n", 1.0))
+    node.air_anti_slam_diameter = float(air_valve_kwargs.get("air_anti_slam_diameter", 0.0))
+    node.air_float_switch_psi = float(air_valve_kwargs.get("air_float_switch_psi", 1.0))
     node.gas_volume = float(air_valve_kwargs.get("gas_volume", 0.05))
     node.tank_volume = float(air_valve_kwargs.get("tank_volume", 2.0))
     node.loss_coeff_in = float(air_valve_kwargs.get("loss_coeff_in", 0.8))

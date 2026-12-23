@@ -4452,12 +4452,15 @@ SimResults MOCSolver::run(double total_time_s, double dt,
         recordStep(results);
     }
 
-    for (const auto& ns : nodes_) {
+    for (int ni = 0; ni < static_cast<int>(nodes_.size()); ++ni) {
+        const auto& ns = nodes_[ni];
         const auto& id = ns.input.id;
-        results.node_min_head_ft[id] = ns.min_head_ft;
-        results.node_max_head_ft[id] = ns.max_head_ft;
-        results.node_min_pressure_psi[id] = ns.min_pressure_psi;
-        results.node_max_pressure_psi[id] = ns.max_pressure_psi;
+        const double h_init = ns.envelope_initialized ? ns.min_head_ft : get_node_head_by_idx(ni);
+        const double p_init = (h_init - ns.input.elevation) / psi_to_ft_;
+        results.node_min_head_ft[id] = ns.envelope_initialized ? ns.min_head_ft : h_init;
+        results.node_max_head_ft[id] = ns.envelope_initialized ? ns.max_head_ft : h_init;
+        results.node_min_pressure_psi[id] = ns.envelope_initialized ? ns.min_pressure_psi : p_init;
+        results.node_max_pressure_psi[id] = ns.envelope_initialized ? ns.max_pressure_psi : p_init;
     }
     for (int i = 0; i < static_cast<int>(pipes_.size()); ++i) {
         const auto& id = pipe_inputs_[i].id;
