@@ -1938,6 +1938,7 @@ void MOCSolver::stepMOC() {
                     newV[pi][0] = (H_P - bndry[pi].C_M) / bndry[pi].B;
                 }
                 ns.surge_level_ft = z_floor;
+                ns.tank_flow_gpm = 0.0;
                 break;
             }
 
@@ -1991,6 +1992,7 @@ void MOCSolver::stepMOC() {
                 }
             }
             ns.surge_level_ft = H_next;
+            ns.tank_flow_gpm = net_Q / GPM_TO_CFS;
             break;
         }
 
@@ -2100,7 +2102,7 @@ void MOCSolver::stepMOC() {
             // Store transient metrics
             const double H_g_abs_new = ns.gas_constant /
                 std::pow(std::max(ns.gas_volume_ft3, 1e-9), n.polytropic_n);
-            ns.gas_pressure_psi = (H_g_abs_new - 33.9) / psi_to_ft_;
+            ns.gas_pressure_psi = (H_g_abs_new - H_ATM_FT) / psi_to_ft_;
             ns.tank_flow_gpm = Q_net / GPM_TO_CFS;
             break;
         }
@@ -4714,7 +4716,7 @@ StepSnapshot MOCSolver::capture_step_snapshot() const {
             node.air_loss_rate_gpm = ns.air_loss_rate_gpm;
             node.air_cumulative_loss_gal = ns.air_cumulative_loss_gal;
         }
-        if (n.type == NodeType::HydropneumaticTank) {
+        if (n.type == NodeType::HydropneumaticTank || n.type == NodeType::Standpipe) {
             node.tank_flow_gpm = ns.tank_flow_gpm;
         }
         if (n.type == NodeType::CheckValve ||

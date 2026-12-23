@@ -784,6 +784,18 @@ PYBIND11_MODULE(_rthym_moc, m) {
                     if (nd.valve_position.has_value()) {
                         d["valve_position"] = *nd.valve_position;
                     }
+                    if (nd.surge_level_ft.has_value()) {
+                        d["surge_level_ft"] = *nd.surge_level_ft;
+                    }
+                    if (nd.gas_volume_ft3.has_value()) {
+                        d["gas_volume_ft3"] = *nd.gas_volume_ft3;
+                    }
+                    if (nd.gas_pressure_psi.has_value()) {
+                        d["gas_pressure_psi"] = *nd.gas_pressure_psi;
+                    }
+                    if (nd.tank_flow_gpm.has_value()) {
+                        d["tank_flow_gpm"] = *nd.tank_flow_gpm;
+                    }
                     nodes_out[nd.id.c_str()] = d;
                 }
                 py::dict out;
