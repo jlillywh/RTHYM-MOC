@@ -2771,15 +2771,55 @@ void MOCSolver::stepMOC() {
                         }
                     }
 
-                    if (H_dn < H_vap) {
-                        H_dn = H_vap;
-                        Q    = (C_up - H_dn) / std::max(Bi, 1e-12);
-                        H_up = C_up - Bi * Q;
-                    }
-                    if (H_up < H_vap) {
-                        H_up = H_vap;
-                        Q    = (C_up - H_up) / std::max(Bi, 1e-12);
-                        H_dn = C_dn + Bo * Q;
+                    auto solve_pcv_Q_for_H_dn = [&](double h_dn_f) -> double {
+                        const double bi_safe = std::max(Bi, 1e-12);
+                        if (n.type == NodeType::PSV) {
+                            const double h_up_target = std::max(h_dn_f, H_set);
+                            return std::max(0.0, (C_up - h_up_target) / bi_safe);
+                        }
+                        if (n.type == NodeType::PBV) {
+                            return std::max(0.0, (C_up - (h_dn_f + H_set)) / bi_safe);
+                        }
+                        // PRV: if downstream face is at/below setpoint, valve opens for forward flow only
+                        if (h_dn_f > H_set + reg_tol) {
+                            return 0.0;
+                        }
+                        return std::max(0.0, (C_up - h_dn_f) / bi_safe);
+                    };
+                    auto solve_pcv_Q_for_H_up = [&](double h_up_f) -> double {
+                        const double bo_safe = std::max(Bo, 1e-12);
+                        if (n.type == NodeType::PSV) {
+                            if (h_up_f < H_set - reg_tol) {
+                                return 0.0;
+                            }
+                            return std::max(0.0, (h_up_f - C_dn) / bo_safe);
+                        }
+                        if (n.type == NodeType::PBV) {
+                            return std::max(0.0, ((h_up_f - H_set) - C_dn) / bo_safe);
+                        }
+                        // PRV
+                        const double h_dn_target = std::min(h_up_f, H_set);
+                        return std::max(0.0, (h_dn_target - C_dn) / bo_safe);
+                    };
+
+                    if (cavitation_model_ == CavitationModel::DVCM) {
+                        apply_device_dvcm(
+                            C_up, C_dn, Bi, Bo, H_up, H_dn,
+                            solve_pcv_Q_for_H_dn,
+                            solve_pcv_Q_for_H_up,
+                            [&]() { return 0.0; }
+                        );
+                    } else {
+                        if (H_dn < H_vap) {
+                            H_dn = H_vap;
+                            Q    = solve_pcv_Q_for_H_dn(H_vap);
+                            H_up = C_up - Bi * Q;
+                        }
+                        if (H_up < H_vap) {
+                            H_up = H_vap;
+                            Q    = solve_pcv_Q_for_H_up(H_vap);
+                            H_dn = C_dn + Bo * Q;
+                        }
                     }
 
                     set_port(pUp, H_up);
@@ -3385,7 +3425,9 @@ void MOCSolver::stepMOC() {
             n.type == NodeType::Junction ||
             n.type == NodeType::InflowNode ||
             n.type == NodeType::OutflowNode ||
-            ((n.type == NodeType::Valve || n.type == NodeType::Turbine || n.type == NodeType::CheckValve || n.type == NodeType::Pump) &&
+            ((n.type == NodeType::Valve || n.type == NodeType::Turbine ||
+              n.type == NodeType::CheckValve || n.type == NodeType::Pump ||
+              n.type == NodeType::PRV || n.type == NodeType::PSV || n.type == NodeType::PBV) &&
              ns.has_resolved_ports && ns.up_port.pipe_idx >= 0);
         if (cavitation_model_ == CavitationModel::DVCM && is_dvcm_supported) {
             if (!ns.cavity_active) {
