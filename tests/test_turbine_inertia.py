@@ -185,6 +185,20 @@ def test_turbine_inertia_acceleration_comparison():
     assert np.all(speeds_large < 185.0)
 
 
+def test_turbine_rated_torque_starts_the_overspeed():
+    """At rated head and speed the runner makes its rated torque, so a load rejection starts at the hand-worked rate.
+
+    P = 500 gpm x 120 ft x 0.80 / 3960 = 12.12 hp; T = 5252 P / 1800 rpm = 35.37 lb-ft;
+    dN/dt = 307.486 T / WR2 = 108.7 rpm/s for WR2 = 100 lb-ft2, or 6.04 % of rated speed per second.
+    """
+    dt = 0.001
+    solver = _build_test_network(inertia_wr2=100.0, has_power=False)
+    speeds = np.asarray(solver.run(total_time=0.05, dt=dt)["turbine_speed"]["Turbine_A"])
+    torque = 5252.0 * (500.0 * 120.0 * 0.80 / 3960.0) / 1800.0
+    expected = 307.486 * torque / 100.0 / 1800.0 * 100.0  # % per second
+    assert (speeds[0] - 100.0) / dt == pytest.approx(expected, rel=0.03)
+
+
 def test_turbine_si_interface():
     """Verify that SI wrapper functions work correctly with turbine speed telemetry."""
     # Build SI network

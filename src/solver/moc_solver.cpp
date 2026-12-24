@@ -3031,7 +3031,9 @@ void MOCSolver::stepMOC() {
                 const double H_design = std::max(1e-6, n.design_head);
                 const double dH_ratio = dH / H_design;
 
-                const double T_stall = 1.5 * ns.rated_torque_ftlb * G * dH_ratio;
+                // Torque falls in a straight line from stall to zero at runaway (1.8 x rated speed), so
+                // stall torque is 1 / (1 - 1/1.8) = 2.25 x rated for full rated torque at rated speed.
+                const double T_stall = 2.25 * ns.rated_torque_ftlb * G * dH_ratio;
                 const double N_runaway = 1.8 * N_rated * std::sqrt(dH_ratio);
                 const double N_current = (n.current_speed / 100.0) * N_rated;
 
