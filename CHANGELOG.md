@@ -8,20 +8,19 @@ versioning for package releases.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-25
+
 ### Added
+- **Surge anticipation valve** with a low-pressure and a high-pressure pilot, and slow closing (#159).
+- **Air valve gas behavior and dual-stage anti-slam float** (#160).
+- **Valve closure curves**: linear, gate, butterfly, globe, power law and custom (#152).
+- **Dynamic check valves, standpipes, Suter turbines, and altitude and initial-state checks** (#152).
+- **Native Hazen-Williams, Darcy-Weisbach and Chezy-Manning friction** for each pipe (#151).
+- **EPANET import** of controls, rules, clock times and reservoir head patterns (#153, #156).
+- **`ScenarioStudy` and `compare_scenarios`** with acceptance screening (#154).
+- **Event reports**, study package export and optional plots (#157); **pipe-force summaries and surge device sizing help** (#158).
+- **Pressure-dependent demand by orifice, and multi-point Suter pump curves** (#144).
 - **Viscoelastic pipe wall for plastic pipes**: `PipeInput.creep_compliance` (J_k, 1/Pa) and `PipeInput.retardation_times` (tau_k, s), or `add_creep_element(J, tau)`, give a pipe a generalised Kelvin-Voigt creep function (Covas et al. 2005). The retarded hoop strain enters the continuity equation as (2a²/g)·∂ε_r/∂t; each element is integrated exactly for a head that changes linearly over the step, and the term is solved implicitly at every grid point and pipe end, so all node boundaries see it. Empty lists (the default) leave the wall elastic and results unchanged. `tests/test_viscoelastic_wall.py`: with a very short retardation time the pipe rings like an elastic pipe with 1/E_eff = 1/E + J (period within 0.12%); on the Covas HDPE rig the published creep coefficients lower the first peak, lengthen the period by about 11% and remove most of the late oscillation; PVC (Bergant et al. 2011) damps less than HDPE.
-
-### Changed
-- **`VardyBrownIIR` runs faster**: the sum-of-exponentials kernel now uses a quadrature step of 1.5 in log-rate space (was 1.0), and the terms whose rate is under 0.1% of B* (which all decay at B*) are merged into one. A typical pipe goes from 25-29 terms to 13-16. The kernel stays within 0.4% of the exact Vardy-Brown weighting function; head traces after a valve closure (4, 12 and 36 in pipes) move by at most 0.07% of the pressure swing. In the browser build, R-THYM's looped-network demo (12 nodes, 15 pipes, 5 min) runs its Fast Run in 49 s instead of 67 s (the legacy Brunone filter: 30 s). Merging the slow terms alone changes nothing to print precision.
-
-### Fixed
-- **Turbines make their full rated torque at rated speed**: the torque line runs from stall to zero at runaway (1.8 x rated), and stall torque was 1.5 x rated, which left 67% of rated torque at rated speed, so a unit sped up too slowly after a load rejection. It is now 2.25 x rated. `tests/test_turbine_inertia.py` checks the first moment's speed rise against a hand calculation.
-- **Pipes next to a valve or pump start at the steady state**: a Valve, CheckValve, Pump or pressure valve stores one head (its upstream face), so a pipe leaving one, or entering one from a junction, was started flat at the head of its other end. A long pipe was then out of balance by its whole friction loss and the network surged at t = 0 with nothing changing: two open valves joined by a 2,433 ft main at 16 ft/s (TSNet's Tnet3) threw 120 GPM, and a pump shut-down on Tnet3 matched TSNet with correlation 0.71 at one junction. These pipes now start from the other end's head plus or minus their own friction loss (short stubs are unchanged, their loss being near zero); Tnet3 now correlates with TSNet at 0.975 to 0.999 at all five monitored junctions. `tests/test_device_pipe_initial_head.py`. `test_multi_device_placement_benchmark.py`: the 300/1200 ft remote-vessel layout's trip-window mean head went from 5.3 to 12.6 ft (still far below the near-pump layouts' 171 ft); thresholds widened to 20 ft and 40 negative-head steps. Two cases at the cavitation edge (the 2000 ft main in `test_pipe_length_benchmark.py`, the 6 ft³ vessel in `test_hydropneumatic_size_benchmark.py`) dipped below zero for a step on macOS or Windows; they now allow up to 2 negative-head steps, and the stay-above-zero check covers mains of 4000 ft and longer.
-- **`VardyBrownIIR` now damps high-frequency oscillations**: the model used a single low-pass filter (time constant `usf_tau`, scaled by `dt/usf_tau`), which gives only `1/(omega*usf_tau)` of the Vardy–Brown damping. A 10 ft pipe between a standpipe and a closed valve (quarter-wave mode near 26 Hz) therefore rang at about the quasi-steady rate for the whole run. The unsteady term is now the Vardy–Brown convolution itself, with the weighting function written as a sum of exponentials (within 0.4% of the exact kernel) and advanced recursively. On that case it damps at the rate boundary-layer theory gives for oscillating flow in a rigid pipe; `tests/test_short_pipe_ringing.py` checks the rate and that it does not depend on the time step.
-
-## [0.4.2] - 2026-08-14
-
-### Added
 - **High-Fidelity MOC Solver Performance Optimization**: Optimizes transient simulation speeds when running at fine time-steps (e.g., 0.0005 s or 0.0001 s). By capping the maximum number of grid segments per pipe and using timeline wave-speed interpolation, the solver avoids massive grid-point computation overhead. High-fidelity surge simulations that previously took over a minute now complete in **under 3 seconds** (up to a 30x speedup).
 - **Grid Discretization Mode Controls**: Exposes new options to modelers in the Simulation Settings dialog to control numerical accuracy and damping:
   * **Courant Interpolation (Variable Cr ≤ 1)**: Preserves exact physical wave travel times across all pipes using spatial interpolation (ideal for fast screening and large models, though it introduces minor numerical damping).
@@ -31,12 +30,6 @@ versioning for package releases.
 - **Surge Relief Valve (SRV) Node Type**: Implements a dedicated Surge Relief Valve boundary element to model fast-acting pressure relief systems and size over-pressure protection devices.
 - **Valve Residual Headloss ($k_{open}$)**: Adds a residual fully-open loss coefficient property to model valve-specific restriction and design pressure drop.
 - **Live Telemetry Solver Reminders**: Displays the active discretization mode, segment cap, and cavitation model directly in the System Overview sidebar panel during simulation playback.
-
-### Fixed
-- Fixed Binder `CASES` NameError in canonical notebook.
-- Fixed `setattr` typo breaking `long_pipe` valve notebook CI.
-
-### Added
 - **Long-pipeline Phase 6 — transient friction selector**: `TransientFrictionModel` enum with `BrunoneIIR` (default), `Steady`, `Vitkovsky` (local/convective acceleration USF), and `QuasiSteady` (Hazen–Williams Darcy `f` updated from local velocity each step, no USF). Long-pipe damping comparison test (`test_long_pipe_peak_envelope_decay_differs_quasi_steady_vs_vitkovsky`, `@pytest.mark.slow`) on a 5-mile line with capped grid. Literature cross-checks in `tests/test_transient_friction_literature.py` and [docs/transient_friction_verification.md](docs/transient_friction_verification.md).
 - **Long-pipeline Phase 5 — chainage air valves**: `PipeNetwork`, `split_pipe_at_chainage()`, `attach_air_valve_at_chainage()`, and `attach_air_valve_at_survey_high_point()` split a pipe at a chainage (or survey summit) and insert an `AirValve` junction; helpers `elevation_at_chainage_ft`, `head_at_chainage_ft`, and `survey_high_point_chainage_ft` support placement from elevation tables.
 - **Long-pipeline Phase 4 — grid scaling**: `set_grid_policy()` / `set_max_segments_per_pipe()` cap MOC segment count with Courant wave-speed adjustment; per-pipe `wave_speed_design_fps`, `wave_speed_adjusted_fps`, and `distortion_pct` in `run()` results and `summarize_study()`; configurable distortion warn/error; sparse interior DVCM via `PipeInput.interior_dvcm_chainages_ft`; LP-PERF-01 benchmark (`scripts/benchmark_long_pipeline_budget.py`); §6 tradeoffs in `docs/dvcm_timestep_guidance.md`.
@@ -52,6 +45,21 @@ versioning for package releases.
 - Cross-engine surge notebook `examples/cross_engine_surge_verification.ipynb` with checked-in `tests/TSNet_Standpipe_B8_*` (TSNet B.8 standpipe) and EPANET pre-trip vs MOC; `tests/cross_engine_verification_utils.py`, `scripts/export_tsnet_standpipe_reference.py`.
 - **Long-pipeline Phase 7 — R-THYM migration**: [docs/long_pipeline_rthym_migration.md](docs/long_pipeline_rthym_migration.md) — incremental rollout for `record_pipe_profiles`, `enable_interior_dvcm`, grid scaling, and chainage air valves.
 - **Long-pipeline Phase 7 — validation hardening**: `tests/test_long_pipeline_surge.py`, `tests/test_long_pipeline_surge_utils.py`, `tests/test_long_pipeline_surge_verification.py`, `examples/long_pipeline_surge_verification.ipynb`; LP-PERF-01 PR CI job (`pytest -m slow tests/test_long_pipeline_perf.py`).
+
+### Changed
+- **Default transient friction is now `VardyBrownIIR`** (was `BrunoneIIR`, which is deprecated). Results of models that relied on the default change (#151).
+- **Wave-speed distortion limit is now 5% by default**; a run above it warns (#151).
+- **A blank valve or turbine diameter takes its connected pipe's diameter** (#152).
+- **`VardyBrownIIR` runs faster**: the sum-of-exponentials kernel now uses a quadrature step of 1.5 in log-rate space (was 1.0), and the terms whose rate is under 0.1% of B* (which all decay at B*) are merged into one. A typical pipe goes from 25-29 terms to 13-16. The kernel stays within 0.4% of the exact Vardy-Brown weighting function; head traces after a valve closure (4, 12 and 36 in pipes) move by at most 0.07% of the pressure swing. In the browser build, R-THYM's looped-network demo (12 nodes, 15 pipes, 5 min) runs its Fast Run in 49 s instead of 67 s (the legacy Brunone filter: 30 s). Merging the slow terms alone changes nothing to print precision.
+
+### Fixed
+- **Audit fixes F1 to F8**: sign of the Vitkovsky friction term, volume-tracking vapor cavities, vapor floor inside level pipes, inline devices whichever way their pipes are drawn, relief valve ramp, and highest and lowest heads taken at every step (#151).
+- **Air valve pocket** solved together with its node, with limits on its air mass (#143).
+- **Turbines make their full rated torque at rated speed**: the torque line runs from stall to zero at runaway (1.8 x rated), and stall torque was 1.5 x rated, which left 67% of rated torque at rated speed, so a unit sped up too slowly after a load rejection. It is now 2.25 x rated. `tests/test_turbine_inertia.py` checks the first moment's speed rise against a hand calculation.
+- **Pipes next to a valve or pump start at the steady state**: a Valve, CheckValve, Pump or pressure valve stores one head (its upstream face), so a pipe leaving one, or entering one from a junction, was started flat at the head of its other end. A long pipe was then out of balance by its whole friction loss and the network surged at t = 0 with nothing changing: two open valves joined by a 2,433 ft main at 16 ft/s (TSNet's Tnet3) threw 120 GPM, and a pump shut-down on Tnet3 matched TSNet with correlation 0.71 at one junction. These pipes now start from the other end's head plus or minus their own friction loss (short stubs are unchanged, their loss being near zero); Tnet3 now correlates with TSNet at 0.975 to 0.999 at all five monitored junctions. `tests/test_device_pipe_initial_head.py`. `test_multi_device_placement_benchmark.py`: the 300/1200 ft remote-vessel layout's trip-window mean head went from 5.3 to 12.6 ft (still far below the near-pump layouts' 171 ft); thresholds widened to 20 ft and 40 negative-head steps. Two cases at the cavitation edge (the 2000 ft main in `test_pipe_length_benchmark.py`, the 6 ft³ vessel in `test_hydropneumatic_size_benchmark.py`) dipped below zero for a step on macOS or Windows; they now allow up to 2 negative-head steps, and the stay-above-zero check covers mains of 4000 ft and longer.
+- **`VardyBrownIIR` now damps high-frequency oscillations**: the model used a single low-pass filter (time constant `usf_tau`, scaled by `dt/usf_tau`), which gives only `1/(omega*usf_tau)` of the Vardy–Brown damping. A 10 ft pipe between a standpipe and a closed valve (quarter-wave mode near 26 Hz) therefore rang at about the quasi-steady rate for the whole run. The unsteady term is now the Vardy–Brown convolution itself, with the weighting function written as a sum of exponentials (within 0.4% of the exact kernel) and advanced recursively. On that case it damps at the rate boundary-layer theory gives for oscillating flow in a rigid pipe; `tests/test_short_pipe_ringing.py` checks the rate and that it does not depend on the time step.
+- Fixed Binder `CASES` NameError in canonical notebook.
+- Fixed `setattr` typo breaking `long_pipe` valve notebook CI.
 
 ## [0.4.1] - 2026-06-03
 
