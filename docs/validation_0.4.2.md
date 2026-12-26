@@ -20,7 +20,7 @@ Other independent checks that pass: the Bergant and Simpson laboratory peaks, EP
 | Set | Result |
 |---|---|
 | Default (`pytest -q`) | 587 passed, 2 skipped |
-| Slow and WASM (`-m "slow or wasm_runtime"`) | 3 passed, 2 failed |
+| Slow and WASM (`-m "slow or wasm_runtime"`) | 5 passed |
 
 - **Skipped:** two comparisons whose reference traces are not in the repository (Bergant Adelaide digitized trace, TSNet standpipe trace).
-- **Failed:** two checks of the Vitkovsky friction model against a trace stored in June 2026 (`test_transient_friction_literature.py`). The late surge is 11.3 ft against 13.2 ft stored. The stored trace predates the sign correction in #151. The physical checks in the same tests, more damping than steady friction, pass. The default model, `VardyBrownIIR`, is not affected.
+- **Vitkovsky reference:** recorded again for this release. The June 2026 values predate the sign correction in #151: the late surge is 11.3 ft, not 13.2 ft. The model still has to damp more than steady friction, which the same tests check. The default model, `VardyBrownIIR`, is not affected.

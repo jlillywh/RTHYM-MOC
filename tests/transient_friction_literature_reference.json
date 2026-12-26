@@ -69,28 +69,29 @@
       "two_hf_ft": 4.203676231178867,
       "threshold_ft": 368.3771110936017,
       "peak_heads_ft": [
-        656.3231258543333,
-        667.1821800053248,
-        649.1673969736212
+        476.75326515430316,
+        471.05350317496675,
+        466.09777092813243
       ],
       "peak_times_s": [
-        1.57,
-        4.72,
-        7.59
+        1.45,
+        4.45,
+        7.45
       ],
       "period_s": [
-        3.1499999999999995,
-        2.87
+        3.0,
+        3.0
       ],
-      "mean_period_s": 3.01,
+      "mean_period_s": 3.0,
       "peak_decays_ft": [
-        -10.859054150991483,
-        18.014783031703587
+        5.699761979336415,
+        4.955732246834316
       ],
-      "mean_decay_ft": 3.577864440356052,
-      "total_peak_decay_ft": 7.155728880712104
+      "mean_decay_ft": 5.3277471130853655,
+      "total_peak_decay_ft": 10.655494226170731
     },
-    "directional": "total_peak_decay_ft >= steady_total_peak_decay_ft"
+    "directional": "total_peak_decay_ft >= steady_total_peak_decay_ft",
+    "re_recorded": "Vitkovsky values recorded again on 2026-12-26 with 0.4.2. The June 2026 values predate the sign correction of the Vitkovsky friction term in #151. The steady and quasi-steady values are the June 2026 ones, unchanged."
   },
   "lp07_long_pipe": {
     "directional": "vit_late_mean_ft < quasi_late_mean_ft",
@@ -121,29 +122,30 @@
         21.063572237341702
       ],
       "vit_envelope_ft": [
-        265.70987623622966,
-        225.4460776078514,
-        208.3412156207686,
-        178.49466759228278,
-        146.69102176763147,
-        127.24829839739812,
-        109.80456759116021,
-        83.76515276323846,
-        72.43378010270601,
-        58.95846948535302,
-        46.71811170196236,
-        39.88092743782988,
-        31.79967236100663,
-        25.187630095496502,
-        20.637520149154284,
-        15.764240304564623,
-        13.26476683610133,
-        10.480861372201048
+        205.56655586076437,
+        187.65299942441862,
+        157.73622413156028,
+        145.47821910283943,
+        114.77416571468933,
+        97.71907915370622,
+        80.3208880663114,
+        68.06168016558644,
+        53.49203813554976,
+        47.97307762834538,
+        40.38629909086552,
+        32.527709652327474,
+        26.582112323462013,
+        20.038395770786508,
+        16.67279051667282,
+        13.075147973589822,
+        11.714533103510178,
+        9.0483812094256
       ],
       "quasi_late_mean_ft": 24.497554107875448,
-      "vit_late_mean_ft": 13.169956170955667,
+      "vit_late_mean_ft": 11.279354095508532,
       "quasi_decay_ratio": 0.08988455212846565,
-      "vit_decay_ratio": 0.039444756516626524
-    }
+      "vit_decay_ratio": 0.044016796270859866
+    },
+    "re_recorded": "Vitkovsky values recorded again on 2026-12-26 with 0.4.2. The June 2026 values predate the sign correction of the Vitkovsky friction term in #151. The steady and quasi-steady values are the June 2026 ones, unchanged."
   }
 }
