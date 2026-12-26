@@ -8,6 +8,9 @@ versioning for package releases.
 
 ## [Unreleased]
 
+### Added
+- **`get_pipe_profile(ids, envelope)` in the web build**: head at every grid point of the named pipes, with the highest and lowest so far. Read-only; no result changes.
+
 ## [0.4.2] - 2026-12-25
 
 ### Added
