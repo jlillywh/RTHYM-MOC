@@ -120,6 +120,14 @@ emscripten::val get_pipe_grid_view(const MOCSolver& solver) {
     return out;
 }
 
+// A Float32Array that owns its data, so it can be transferred from a worker.
+emscripten::val get_pipe_profile_view(const MOCSolver& solver, const emscripten::val& pipe_ids, bool envelope) {
+    const std::vector<float> packed =
+        solver.capture_pipe_profile(emscripten::vecFromJSArray<std::string>(pipe_ids), envelope);
+    return emscripten::val::global("Float32Array").new_(
+        emscripten::val(emscripten::typed_memory_view(packed.size(), packed.data())));
+}
+
 emscripten::val get_packed_step_snapshot_view(const MOCSolver& solver) {
     static std::vector<double> packed;
     const StepSnapshot snap = solver.capture_step_snapshot();
@@ -353,5 +361,6 @@ EMSCRIPTEN_BINDINGS(rthym_moc) {
             return convert_snapshot_to_val(solver.capture_step_snapshot());
         })
         .function("get_packed_step_snapshot", &get_packed_step_snapshot_view)
-        .function("get_pipe_grid", &get_pipe_grid_view);
+        .function("get_pipe_grid", &get_pipe_grid_view)
+        .function("get_pipe_profile", &get_pipe_profile_view);
 }

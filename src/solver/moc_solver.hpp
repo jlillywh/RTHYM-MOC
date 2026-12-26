@@ -578,6 +578,11 @@ public:
 
     StepSnapshot capture_step_snapshot() const;
 
+    // Head (ft) at every grid point of the named pipes, from_node to to_node, as last stepped.
+    // Per pipe: point count, live heads, then with ``envelope`` the highest and lowest so far.
+    // An unknown pipe gives a count of 0. Read-only.
+    std::vector<float> capture_pipe_profile(const std::vector<std::string>& pipe_ids, bool envelope) const;
+
     // Evaluate dimensionless effective discharge opening tau in [0, 1] from stroke % (F9).
     static double evaluate_valve_tau(const NodeInput& n, double setting_pct);
 

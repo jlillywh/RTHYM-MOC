@@ -4688,6 +4688,25 @@ void MOCSolver::evaluateControlRules(double t_now) {
     }
 }
 
+std::vector<float> MOCSolver::capture_pipe_profile(const std::vector<std::string>& pipe_ids, bool envelope) const {
+    std::vector<float> out;
+    for (const auto& id : pipe_ids) {
+        const auto it = pipe_idx_map_.find(id);
+        if (it == pipe_idx_map_.end()) {
+            out.push_back(0.0f);
+            continue;
+        }
+        const PipeState& ps = pipes_[it->second];
+        out.push_back(static_cast<float>(ps.H.size()));
+        out.insert(out.end(), ps.H.begin(), ps.H.end());
+        if (envelope) {
+            out.insert(out.end(), ps.max_H.begin(), ps.max_H.end());
+            out.insert(out.end(), ps.min_H.begin(), ps.min_H.end());
+        }
+    }
+    return out;
+}
+
 StepSnapshot MOCSolver::capture_step_snapshot() const {
     StepSnapshot snapshot;
     snapshot.time_s = t_now_;
