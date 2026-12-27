@@ -392,8 +392,8 @@ PYBIND11_MODULE(_rthym_moc, m) {
             HydropneumaticTank: connection orifice diameter.
             AirValve: large-orifice air-admission diameter.
         air_release_head : float, ft
-            AirValve: gauge head offset applied to the vent reference.
-            Default 0.0, so the vent references atmosphere at the node elevation.
+            AirValve: back pressure on the vent. Air leaves only above it and always
+            comes in at open-air pressure. Default 0.0, a vent in open air.
         air_release_diameter : float, inches
             AirValve: small-orifice air-release diameter used during repressurisation.
         design_velocity : float, ft/s  (Turbine; computed from design_flow if 0)
