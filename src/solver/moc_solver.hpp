@@ -136,7 +136,7 @@ struct NodeInput {
     double  closing_time        = 0.20;  // s, SRV/SAV full-stroke closing time (smooth proportional ramp)
     double  tailwater_depth     = 0.0;   // ft above elevation for terminal Valve outlet (0 = atmosphere)
     double  design_velocity     = 0.0;   // ft/s  (Turbine; computed from design_flow if 0)
-    double  air_release_head    = 0.0;   // ft above elevation where AirValve vent is referenced (default = atmosphere)
+    double  air_release_head    = 0.0;   // ft, AirValve: back pressure on the vent; air leaves only above it (0 = open air)
     double  air_release_diameter = 0.25; // inches (AirValve small-orifice release port)
     double  air_polytropic_n    = 1.0;   // AirValve pocket polytropic exponent (1.0=isothermal default, 1.2-1.4=polytropic/adiabatic)
     double  air_anti_slam_diameter = 0.0;// inches (optional larger kinetic exhaust port below float-switch dp; <= 0 disables)

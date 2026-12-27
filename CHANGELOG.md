@@ -8,6 +8,11 @@ versioning for package releases.
 
 ## [Unreleased]
 
+## [0.4.4] - Unreleased
+
+### Fixed
+- **Air valves take in air at open-air pressure only.** With `air_release_head` above 0 the valve used to draw in air at that pressure without end and pushed water like a pump. It is now a back pressure on the vent: air leaves only above it. Results with `air_release_head = 0` do not change; negative values count as 0.
+
 ## [0.4.3] - 2026-12-26
 
 ### Added

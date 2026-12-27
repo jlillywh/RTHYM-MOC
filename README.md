@@ -680,7 +680,7 @@ node.efficiency       = 0.80          # 0.0 to 1.0 — pump or turbine BEP effic
 node.specific_speed   = 1800.0        # gpm, ft — US pump specific speed (Radial/Mixed/Axial lookup)
 node.closure_time     = 0.03          # s — CheckValve exponential close time (default 0.03)
 node.flipped          = False         # CheckValve: reverse installed direction
-node.air_release_head = 0.0           # ft vent reference above elevation (AirValve)
+node.air_release_head = 0.0           # ft back pressure on the vent (AirValve)
 node.air_release_diameter = 0.25      # inches (AirValve small-orifice release port; <= 0 is sanitized to 0.01)
 node.tank_area        = 10.0          # ft² cross-sectional area (Standpipe; <= 0 is sanitized to 1e-4)
 node.gas_volume       = 10.0          # ft³ initial trapped gas / air-pocket volume
@@ -1409,7 +1409,7 @@ This is not a binary atmospheric clamp. The current model tracks:
 - a finite release port using `air_release_diameter`
 - a local air-pocket / chamber volume using `gas_volume` and `tank_volume`
 - asymmetric admission and release coefficients using `loss_coeff_in` and `loss_coeff_out`
-- an optional vent datum offset using `air_release_head`
+- an optional back pressure on the vent using `air_release_head`: air leaves only above it, and always comes in at open-air pressure
 
 That makes the `AirValve` suitable for cases where vacuum protection, trapped-air
 compression, and delayed re-venting materially affect the transient response.
@@ -1426,7 +1426,7 @@ av.gas_volume       = 0.05    # ft³ — initial trapped air pocket (usually sma
 av.tank_volume      = 2.0     # ft³ — local valve-body / riser chamber volume
 av.loss_coeff_in    = 0.8     # admission discharge coefficient
 av.loss_coeff_out   = 0.7     # release discharge coefficient
-av.air_release_head = 0.0     # ft vent reference above elevation
+av.air_release_head = 0.0     # ft back pressure on the vent
 solver.add_node(av)
 ```
 
