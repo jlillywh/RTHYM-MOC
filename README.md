@@ -90,15 +90,15 @@ Verify:
 python -c "import rthym_moc; print(rthym_moc.__version__)"
 ```
 
-**Platforms:** Linux, macOS, and **Windows** are supported (Python 3.9–3.12;
+**Platforms:** Linux, macOS, and **Windows** are supported (Python 3.9–3.14;
 see CI). For most users, prebuilt wheels are published for the common
 platform/Python combinations below, so no local C++ compiler is needed.
 
 | OS | Wheel architecture | Python |
 |----|--------------------|--------|
-| Linux | x86_64 (`manylinux`) | CPython 3.9–3.12 |
-| macOS | x86_64, arm64 | CPython 3.9–3.12 |
-| Windows | AMD64 | CPython 3.9–3.12 |
+| Linux | x86_64 (`manylinux`) | CPython 3.9–3.14 |
+| macOS | x86_64, arm64 | CPython 3.9–3.14 |
+| Windows | AMD64 | CPython 3.9–3.14 |
 
 If no wheel is available for your platform, `pip` falls back to the source
 distribution and compiles the C++ extension locally. Source builds require a
