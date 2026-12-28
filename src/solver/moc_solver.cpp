@@ -2543,7 +2543,8 @@ void MOCSolver::stepMOC() {
                     ns.valve_velocity = vel;
                     ns.is_closing = closing;
 
-                    double K = (pos > 1e-3) ? (1.0 / (pos * pos) - 1.0) : 1e12;
+                    // The disc's own loss when fully open (k_open), as for the dynamic types, and the loss of closing.
+                    double K = (pos > 1e-3) ? ((1.0 + std::max(0.0, n.k_open)) / (pos * pos) - 1.0) : 1e12;
                     const double K_eq = K / (2.0 * g * A_v * A_v);
 
                     double Q = quadratic_Q(K_eq, B_eq, C_eq_phys);
