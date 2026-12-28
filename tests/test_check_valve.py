@@ -391,3 +391,36 @@ HEADLOSS H-W
 
     with pytest.warns(UserWarning, match="not found"):
         m.load_inp(str(inp_path), use_wntr=False, initial_flows={"P1": 100.0})
+
+
+def test_ideal_check_valve_keeps_its_open_loss():
+    """``k_open`` of an ideal check valve costs head in steady flow, as it does for the dynamic types.
+
+    By hand: 30 ft of head between two reservoirs, 80 ft of 12 in pipe (C = 130) and K = 20 at the valve,
+    30 = 4.727 L (Q / C)^1.852 / d^4.871 + K V^2 / 2g.
+    """
+    area = np.pi / 4.0
+
+    def excess(q):
+        return 4.727 * 80.0 * (q / 130.0) ** 1.852 + 20.0 * (q / area) ** 2 / 64.4 - 30.0
+
+    lo, hi = 0.0, 50.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if excess(mid) < 0.0 else (lo, mid)
+    expected_gpm = lo * 448.831
+
+    def settled(check_type):
+        solver = m.MOCSolver()
+        solver.add_node(_make_node("R1", "PressureBoundary", head=160.0))
+        solver.add_node(_make_node("X1", "CheckValve", head=150.0, diameter=12.0, current_setting=100.0,
+                                   k_open=20.0, check_valve_type=check_type))
+        solver.add_node(_make_node("R2", "PressureBoundary", head=130.0))
+        solver.add_pipe(_make_pipe("P1", "R1", "X1", expected_gpm))
+        solver.add_pipe(_make_pipe("P2", "X1", "R2", expected_gpm))
+        run = solver.run(total_time=20.0, dt=DT_S)
+        return float(np.asarray(run["pipe_flow_gpm"]["P2"])[-1])
+
+    ideal = settled(m.CheckValveType.Ideal)
+    assert ideal == pytest.approx(expected_gpm, rel=0.01)
+    assert ideal == pytest.approx(settled(m.CheckValveType.Nozzle), rel=0.002)
