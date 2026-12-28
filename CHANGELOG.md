@@ -8,13 +8,15 @@ versioning for package releases.
 
 ## [Unreleased]
 
-## [0.4.4] - Unreleased
+## [0.4.4] - 2026-12-28
+
+**Results change in two cases:** models with an ideal check valve that has an open loss (`k_open` above 0), and models with an air valve whose `air_release_head` is above 0. All other results stay the same.
 
 ### Added
 - **Ready-made packages for Python 3.13 and 3.14.** Before, `pip` compiled the engine there and needed a C++ compiler.
 
 ### Fixed
-- **Air valves take in air at open-air pressure only.** With `air_release_head` above 0 the valve used to draw in air at that pressure without end and pushed water like a pump. It is now a back pressure on the vent: air leaves only above it. Results with `air_release_head = 0` do not change; negative values count as 0.
+- **Air valves take in air at open-air pressure only.** With `air_release_head` above 0 the valve used to draw in air at that pressure without end and pushed water like a pump. It is now a back pressure on the vent: air leaves only above it. The air pocket is smaller and the valve no longer pushes the water. Results with `air_release_head = 0` do not change; negative values count as 0.
 - **An ideal check valve keeps its open loss.** `k_open` was used by the dynamic check valve types only, so an ideal one let through more water in a transient run than in steady flow. Results with `k_open = 0` do not change.
 - **EPANET import on Python 3.9.** `rthym-moc[inp]` allowed a setuptools version without `pkg_resources`, which the wntr version for Python 3.9 needs.
 
